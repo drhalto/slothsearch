@@ -63,7 +63,7 @@ pub struct WebPreview {
     visible: bool,
     active_scripted: Option<bool>,
     last_bounds: Option<[i32; 4]>,
-    render_gen: u64,
+    gen: u64,
     hidden_at: Instant,
     /// Where the preview is in the window, for telling a click on a link from a page
     /// that sends itself somewhere.
@@ -139,7 +139,7 @@ impl WebPreview {
             visible: false,
             active_scripted: None,
             last_bounds: None,
-            render_gen: 0,
+            gen: 0,
             hidden_at: Instant::now(),
             pane: Arc::new(Mutex::new([0; 4])),
             broken: false,
@@ -165,6 +165,9 @@ impl WebPreview {
                 // A file or card stays what it is: links to the web open in your browser
                 // when you click them, and are refused when the page goes there by itself.
                 let (hwnd, pane) = (self.parent.0, self.pane.clone());
+                b = b.with_javascript_disabled().with_navigation_handler(move |url| {
+                    if !(url.starts_with("http://") || url.starts_with("https://")) {
+                        return true;
                 b = b.with_javascript_disabled().with_navigation_handler(move |url| match classify_file_nav(&url) {
                     NavAction::AllowInPlace => true,
                     NavAction::OpenExternal => {
@@ -173,6 +176,10 @@ impl WebPreview {
                         }
                         false
                     }
+                    if pointer_in(hwnd, *pane.lock().unwrap_or_else(|e| e.into_inner())) {
+                        crate::launch::shell(None, &url, None);
+                    }
+                    false
                     NavAction::Block => false,
                 });
             }
@@ -194,23 +201,28 @@ impl WebPreview {
         let bounds_changed = switched || self.last_bounds != Some(px);
         // Only one of the two is ever on screen.
         let (active, other) = if scripted { (&self.web, &self.files) } else { (&self.files, &self.web) };
+        if let Some(o) = other {
         if switched
             && let Some(o) = other
         {
             let _ = o.set_visible(false);
         }
         let Some(view) = active else { return };
+        let _ = view.set_bounds(bounds(px));
+        *self.pane.lock().unwrap_or_else(|e| e.into_inner()) = px;
         if bounds_changed {
             let _ = view.set_bounds(bounds(px));
             *self.pane.lock().unwrap_or_else(|e| e.into_inner()) = px;
             self.last_bounds = Some(px);
         }
         if self.loaded.as_ref() != Some(src) {
-            let slot = self.render_gen & 1;
-            self.render_gen = self.render_gen.wrapping_add(1);
+            let slot = self.gen & 1;
+            self.gen = self.gen.wrapping_add(1);
             let ok = match src {
                 Source::File(p) => view.load_url(&file_url(p)).is_ok(),
                 Source::Url(u) => view.load_url(u).is_ok(),
+                Source::Markdown(p) => render_markdown(p, dark).is_some_and(|page| view.load_url(&file_url(&page)).is_ok()),
+                Source::Card(c) => write_page("card.html", &page(&to_html(&c.markdown), &c.folder, dark))
                 Source::Markdown(p) => render_markdown(p, dark, slot).is_some_and(|page| view.load_url(&file_url(&page)).is_ok()),
                 Source::Card(c) => write_page(&format!("card-{slot}.html"), &page(&to_html(&c.markdown), &c.folder, dark))
                     .is_some_and(|page| view.load_url(&file_url(&page)).is_ok()),
@@ -221,6 +233,8 @@ impl WebPreview {
             }
             self.loaded = Some(src.clone());
         }
+        let _ = view.set_visible(true);
+        self.visible = true;
         if !self.visible || switched {
             let _ = view.set_visible(true);
             self.visible = true;
@@ -270,11 +284,13 @@ impl WebPreview {
 
 /// Renders a Markdown file to an HTML page in %TEMP% (so relative images still resolve)
 /// and returns that page's path.
+fn render_markdown(path: &str, dark: bool) -> Option<String> {
 fn render_markdown(path: &str, dark: bool, slot: u64) -> Option<String> {
     let mut bytes = Vec::new();
     std::fs::File::open(path).ok()?.take(2_000_000).read_to_end(&mut bytes).ok()?;
     let text = String::from_utf8_lossy(&bytes);
     // Obsidian/YAML front matter reads as noise in a preview.
+    write_page("markdown.html", &page(&to_html(without_front_matter(&text)), parent(path), dark))
     write_page(&format!("markdown-{slot}.html"), &page(&to_html(without_front_matter(&text)), parent(path), dark))
 }
 
@@ -302,6 +318,7 @@ fn page(body: &str, base: &str, dark: bool) -> String {
     } else {
         ("#1b1b1f", "#5e5e67", "#fbfbfd", "#efeff3", "#dcdce2", "#0b5cad", "#8a5100")
     };
+    let base = file_url(&format!("{}\\", base.trim_end_matches('\\')));
     let base = file_url(&format!("{}\\", base.trim_end_matches('\\')))
         .replace('&', "&amp;")
         .replace('"', "&quot;");

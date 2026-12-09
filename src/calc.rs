@@ -23,6 +23,8 @@ pub fn eval(input: &str) -> Option<Answer> {
     if let Some(a) = convert(s) {
         return Some(a);
     }
+    let tokens = tokenize(s)?;
+    if !looks_like_math(&tokens) {
     let (tokens, has_radix) = tokenize(s)?;
     if !has_radix && !looks_like_math(&tokens) {
         return None;
@@ -61,6 +63,8 @@ enum Tok {
     Comma,
 }
 
+fn tokenize(s: &str) -> Option<Vec<Tok>> {
+    // "1,000,000" is a number unless commas could be argument separators.
 /// Strips `,` only where it separates thousands groups (e.g. `1,000,000`), leaving
 /// function argument commas and malformed comma numbers alone.
 fn strip_thousands_commas(s: &str) -> String {
@@ -86,6 +90,8 @@ fn strip_thousands_commas(s: &str) -> String {
 
 fn tokenize(s: &str) -> Option<(Vec<Tok>, bool)> {
     let owned;
+    let s = if !s.contains('(') && s.contains(',') {
+        owned = s.replace(',', "");
     let s = if s.contains(',') {
         owned = strip_thousands_commas(s);
         owned.as_str()
@@ -179,6 +185,7 @@ fn tokenize(s: &str) -> Option<(Vec<Tok>, bool)> {
             _ => return None,
         }
     }
+    Some(out)
     Some((out, has_radix))
 }
 
@@ -251,6 +258,11 @@ impl Parser<'_> {
 
     fn expr(&mut self) -> Option<Val> {
         let mut left = self.term()?;
+        loop {
+            let op = match self.peek() {
+                Some(Tok::Op(c @ ('+' | '-'))) => *c,
+                _ => break,
+            };
         while let Some(Tok::Op(c @ ('+' | '-'))) = self.peek() {
             let op = *c;
             self.i += 1;
@@ -389,6 +401,8 @@ impl Parser<'_> {
                     self.eat(&Tok::RParen);
                     args
                 } else {
+                    // sqrt 16, sin pi
+                    vec![self.power()?.resolve()]
                     // sqrt 16, sin pi, abs -5
                     vec![self.unary()?.resolve()]
                 };
@@ -448,6 +462,7 @@ pub fn format_num(v: f64, separators: bool) -> String {
     }
     let a = v.abs();
     if !(1e-6..1e15).contains(&a) {
+        return format!("{v:.6e}").replace("e", "e+").replace("e+-", "e-").replace(".000000", "");
         let raw = format!("{v:.6e}");
         let (mant, exp) = raw.split_once('e').unwrap_or((&raw, "0"));
         let mant = mant.trim_end_matches('0').trim_end_matches('.');
@@ -554,7 +569,8 @@ const UNITS: &[Unit] = &[
     Unit { names: &["sqft", "ft2", "ft²", "sq ft", "square feet"], label: "sq ft", dim: Dim::Area, factor: 0.092_903_04 },
     Unit { names: &["km2", "km²", "sq km"], label: "km²", dim: Dim::Area, factor: 1e6 },
     Unit { names: &["sqmi", "mi2", "mi²", "sq mi", "square miles"], label: "sq mi", dim: Dim::Area, factor: 2_589_988.110_336 },
-    Unit { names: &["acre", "acres", "ac"], label: "acres", dim: Dim::Area, factor: 4_046.856_422_4 },
+    Unit { names: &["acre", "acres", "ac"], label: "acres", dim: Dim::Area, factor: 4046.856_422_4 },
+    Unit { names: &["acre", "acres", "ac"], label: "acres", dim: Dim::Area, factor: 4046.856_4224 },
     Unit { names: &["ha", "hectare", "hectares"], label: "ha", dim: Dim::Area, factor: 10_000.0 },
     Unit { names: &["c", "°c", "celsius", "degc"], label: "°C", dim: Dim::Temp, factor: 0.0 },
     Unit { names: &["f", "°f", "fahrenheit", "degf"], label: "°F", dim: Dim::Temp, factor: 1.0 },
@@ -605,6 +621,7 @@ fn convert(s: &str) -> Option<Answer> {
     let amount = match amount_text.parse::<f64>() {
         Ok(v) => v,
         Err(_) => {
+            let tokens = tokenize(amount_text)?;
             let (tokens, _) = tokenize(amount_text)?;
             let mut p = Parser { t: &tokens, i: 0 };
             let v = p.expr()?;
