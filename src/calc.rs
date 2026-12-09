@@ -23,8 +23,8 @@ pub fn eval(input: &str) -> Option<Answer> {
     if let Some(a) = convert(s) {
         return Some(a);
     }
-    let tokens = tokenize(s)?;
-    if !looks_like_math(&tokens) {
+    let (tokens, has_radix) = tokenize(s)?;
+    if !has_radix && !looks_like_math(&tokens) {
         return None;
     }
     let mut p = Parser { t: &tokens, i: 0 };
@@ -41,7 +41,14 @@ fn looks_like_date(s: &str) -> bool {
     let b = s.as_bytes();
     let digits = |r: std::ops::Range<usize>| r.clone().all(|i| b.get(i).is_some_and(u8::is_ascii_digit));
     (b.len() == 10 && digits(0..4) && b[4] == b'-' && digits(5..7) && b[7] == b'-' && digits(8..10))
-        || (s.matches('/').count() == 2 && s.chars().all(|c| c.is_ascii_digit() || c == '/'))
+        || {
+            // 10/11/2024, 3/4/25 or 2024/10/11; 100/5/2 is division.
+            let parts: Vec<&str> = s.split('/').collect();
+            let len = |i: usize| parts[i].len();
+            parts.len() == 3
+                && parts.iter().all(|p| !p.is_empty() && p.bytes().all(|c| c.is_ascii_digit()))
+                && ((len(0) <= 2 && len(1) <= 2 && matches!(len(2), 2 | 4)) || (len(0) == 4 && len(1) <= 2 && len(2) <= 2))
+        }
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -54,17 +61,40 @@ enum Tok {
     Comma,
 }
 
-fn tokenize(s: &str) -> Option<Vec<Tok>> {
-    // "1,000,000" is a number unless commas could be argument separators.
+/// Strips `,` only where it separates thousands groups (e.g. `1,000,000`), leaving
+/// function argument commas and malformed comma numbers alone.
+fn strip_thousands_commas(s: &str) -> String {
+    let b = s.as_bytes();
+    let mut out = String::with_capacity(s.len());
+    let mut i = 0;
+    while i < b.len() {
+        if b[i] == b','
+            && i > 0
+            && b[i - 1].is_ascii_digit()
+            && b.get(i + 1..i + 4).is_some_and(|g| g.iter().all(u8::is_ascii_digit))
+            && !b.get(i + 4).is_some_and(u8::is_ascii_digit)
+        {
+            i += 1;
+            continue;
+        }
+        let ch = s[i..].chars().next().unwrap();
+        out.push(ch);
+        i += ch.len_utf8();
+    }
+    out
+}
+
+fn tokenize(s: &str) -> Option<(Vec<Tok>, bool)> {
     let owned;
-    let s = if !s.contains('(') && s.contains(',') {
-        owned = s.replace(',', "");
+    let s = if s.contains(',') {
+        owned = strip_thousands_commas(s);
         owned.as_str()
     } else {
         s
     };
     let c: Vec<char> = s.chars().collect();
     let mut out = Vec::new();
+    let mut has_radix = false;
     let mut i = 0;
     while i < c.len() {
         let ch = c[i];
@@ -83,6 +113,7 @@ fn tokenize(s: &str) -> Option<Vec<Tok>> {
                     }
                     let text: String = c[start..j].iter().collect();
                     out.push(Tok::Num(i64::from_str_radix(&text, radix).ok()? as f64));
+                    has_radix = true;
                     i = j;
                     continue;
                 }
@@ -148,7 +179,7 @@ fn tokenize(s: &str) -> Option<Vec<Tok>> {
             _ => return None,
         }
     }
-    Some(out)
+    Some((out, has_radix))
 }
 
 const FUNCTIONS: &[&str] = &[
@@ -220,11 +251,8 @@ impl Parser<'_> {
 
     fn expr(&mut self) -> Option<Val> {
         let mut left = self.term()?;
-        loop {
-            let op = match self.peek() {
-                Some(Tok::Op(c @ ('+' | '-'))) => *c,
-                _ => break,
-            };
+        while let Some(Tok::Op(c @ ('+' | '-'))) = self.peek() {
+            let op = *c;
             self.i += 1;
             let right = self.term()?;
             let l = left.resolve();
@@ -361,8 +389,8 @@ impl Parser<'_> {
                     self.eat(&Tok::RParen);
                     args
                 } else {
-                    // sqrt 16, sin pi
-                    vec![self.power()?.resolve()]
+                    // sqrt 16, sin pi, abs -5
+                    vec![self.unary()?.resolve()]
                 };
                 apply(&name, &args).map(val)
             }
@@ -420,7 +448,11 @@ pub fn format_num(v: f64, separators: bool) -> String {
     }
     let a = v.abs();
     if !(1e-6..1e15).contains(&a) {
-        return format!("{v:.6e}").replace("e", "e+").replace("e+-", "e-").replace(".000000", "");
+        let raw = format!("{v:.6e}");
+        let (mant, exp) = raw.split_once('e').unwrap_or((&raw, "0"));
+        let mant = mant.trim_end_matches('0').trim_end_matches('.');
+        let exp = if exp.starts_with('-') { exp.to_string() } else { format!("+{exp}") };
+        return format!("{mant}e{exp}");
     }
     let decimals = (9 - a.log10().floor() as i32).clamp(0, 10) as usize;
     let mut s = format!("{v:.decimals$}");
@@ -522,7 +554,7 @@ const UNITS: &[Unit] = &[
     Unit { names: &["sqft", "ft2", "ft²", "sq ft", "square feet"], label: "sq ft", dim: Dim::Area, factor: 0.092_903_04 },
     Unit { names: &["km2", "km²", "sq km"], label: "km²", dim: Dim::Area, factor: 1e6 },
     Unit { names: &["sqmi", "mi2", "mi²", "sq mi", "square miles"], label: "sq mi", dim: Dim::Area, factor: 2_589_988.110_336 },
-    Unit { names: &["acre", "acres", "ac"], label: "acres", dim: Dim::Area, factor: 4046.856_422_4 },
+    Unit { names: &["acre", "acres", "ac"], label: "acres", dim: Dim::Area, factor: 4_046.856_422_4 },
     Unit { names: &["ha", "hectare", "hectares"], label: "ha", dim: Dim::Area, factor: 10_000.0 },
     Unit { names: &["c", "°c", "celsius", "degc"], label: "°C", dim: Dim::Temp, factor: 0.0 },
     Unit { names: &["f", "°f", "fahrenheit", "degf"], label: "°F", dim: Dim::Temp, factor: 1.0 },
@@ -573,7 +605,7 @@ fn convert(s: &str) -> Option<Answer> {
     let amount = match amount_text.parse::<f64>() {
         Ok(v) => v,
         Err(_) => {
-            let tokens = tokenize(amount_text)?;
+            let (tokens, _) = tokenize(amount_text)?;
             let mut p = Parser { t: &tokens, i: 0 };
             let v = p.expr()?;
             if p.i != tokens.len() {
@@ -622,7 +654,12 @@ mod tests {
         assert_eq!(v("sqrt 16").as_deref(), Some("4"));
         assert_eq!(v("max(1, 7, 3)").as_deref(), Some("7"));
         assert_eq!(v("0x1F + 1").as_deref(), Some("32"));
+        assert_eq!(v("0xFF").as_deref(), Some("255"));
+        assert_eq!(v("0b101010").as_deref(), Some("42"));
+        assert_eq!(v("abs -5").as_deref(), Some("5"));
         assert_eq!(v("1,000,000 / 4").as_deref(), Some("250000"));
+        assert_eq!(v("max(1,000, 2,500)").as_deref(), Some("2500"));
+        assert_eq!(v("1,2 + 3"), None);
         assert_eq!(v("1.5e3 * 2").as_deref(), Some("3000"));
         assert_eq!(v("(1+2").as_deref(), Some("3"));
     }
@@ -650,6 +687,14 @@ mod tests {
     }
 
     #[test]
+    fn dates_are_not_division_but_three_numbers_can_be() {
+        assert_eq!(v("10/11/2024"), None);
+        assert_eq!(v("3/4/25"), None);
+        assert_eq!(v("2024/10/11"), None);
+        assert_eq!(v("100/5/2").as_deref(), Some("10"));
+    }
+
+    #[test]
     fn not_math() {
         assert_eq!(v("42"), None);
         assert_eq!(v("chrome"), None);
@@ -667,6 +712,8 @@ mod tests {
         assert_eq!(eval("1000*1234.5").unwrap().display, "1,234,500");
         assert_eq!(eval("-1234567/10").unwrap().display, "-123,456.7");
         assert_eq!(format_num(1e20, false), "1e+20");
+        assert_eq!(format_num(1.5e20, false), "1.5e+20");
+        assert_eq!(format_num(2.5e-8, false), "2.5e-8");
     }
 
     #[test]

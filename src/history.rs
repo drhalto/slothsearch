@@ -32,19 +32,19 @@ fn path() -> std::path::PathBuf {
 
 impl History {
     pub fn load() -> History {
-        std::fs::read_to_string(path())
-            .ok()
-            .and_then(|t| serde_json::from_str(&t).ok())
-            .unwrap_or_default()
+        let mut h: History = crate::util::load_json(&path());
+        // Older versions remembered "Show all N matches in Everything" rows.
+        h.entries.retain(|_, e| !matches!(&e.target, Target::Url { url } if url.starts_with("everything:")));
+        h
     }
 
     fn save(&self) {
         let p = path();
         let tmp = p.with_extension("json.tmp");
-        if let Ok(text) = serde_json::to_string(self) {
-            if std::fs::write(&tmp, text).is_ok() {
-                let _ = std::fs::rename(&tmp, &p);
-            }
+        if let Ok(text) = serde_json::to_string(self)
+            && std::fs::write(&tmp, text).is_ok()
+        {
+            let _ = std::fs::rename(&tmp, &p);
         }
     }
 
@@ -70,9 +70,10 @@ impl History {
         e.count += 1;
         e.last = now_secs();
         if !q.is_empty() && q.len() <= 40 {
-            *e.queries.entry(q).or_default() += 1;
+            *e.queries.entry(q.clone()).or_default() += 1;
             if e.queries.len() > 12 {
-                let weakest = e.queries.iter().min_by_key(|(_, n)| **n).map(|(k, _)| k.clone());
+                // Never the one just learned, which would tie for weakest.
+                let weakest = e.queries.iter().filter(|(k, _)| **k != q).min_by_key(|(_, n)| **n).map(|(k, _)| k.clone());
                 if let Some(k) = weakest {
                     e.queries.remove(&k);
                 }
@@ -94,10 +95,10 @@ impl History {
     }
 
     pub fn forget(&mut self, item: &Item) {
-        if let Some(key) = item.key() {
-            if self.entries.remove(&key).is_some() {
-                self.save();
-            }
+        if let Some(key) = item.key()
+            && self.entries.remove(&key).is_some()
+        {
+            self.save();
         }
     }
 
@@ -125,7 +126,7 @@ impl History {
     /// Most recently used first.
     pub fn recent(&self, n: usize) -> Vec<&Entry> {
         let mut v: Vec<&Entry> = self.entries.values().collect();
-        v.sort_by(|a, b| b.last.cmp(&a.last));
+        v.sort_by_key(|b| std::cmp::Reverse(b.last));
         v.truncate(n);
         v
     }

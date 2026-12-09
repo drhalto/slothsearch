@@ -137,7 +137,7 @@ impl eframe::App for SlothSearch {
             1 => {
                 self.hiding = 0;
                 self.visible = false;
-                self.hidden_at = Instant::now();
+                self.hidden_at = Some(Instant::now());
                 self.keys.clear();
                 self.keys_next.clear();
                 shell::hide(self.hwnd);
@@ -188,7 +188,12 @@ impl eframe::App for SlothSearch {
         ui.multiply_opacity(t);
 
         self.web_target = None;
-        let has_list = !self.sections.is_empty() || !self.query.trim().is_empty();
+        let has_list = !self.sections.is_empty()
+            || !self.query.trim().is_empty()
+            || self.filter_menu
+            || self.filter.is_some()
+            || self.scope.is_some()
+            || self.mode == Mode::Windows;
         let target_h = if has_list { SEARCH_H + LIST_H + FOOTER_H } else { SEARCH_H };
         let panel_h = ctx.animate_value_with_time(egui::Id::new("panel-h"), target_h, 0.12);
         // The web preview waits for the panel to finish opening: loading into a viewport
@@ -276,12 +281,12 @@ impl SlothSearch {
                         self.built = None;
                     }
                     KeyCmd::Combo(c) if c == "Enter" => {
-                        if let Some(item) = self.renaming.take() {
-                            self.engine.favorites.rename(&item, &self.query);
-                        }
+                        let changed = self.renaming.take().is_some_and(|item| self.engine.favorites.rename(&item, &self.query));
                         self.query.clear();
                         self.built = None;
-                        self.toast = Some(("Renamed".into(), Instant::now(), false));
+                        if changed {
+                            self.toast = Some(("Renamed".into(), Instant::now(), false));
+                        }
                     }
                     _ => {}
                 }
@@ -332,13 +337,11 @@ impl SlothSearch {
                     self.toggle_mark(self.selected);
                     self.armed = None;
                 }
-                KeyCmd::ToggleActions => {
-                    if self.selected_item().is_some() {
-                        self.actions_open = true;
-                        self.action_sel = 0;
-                        self.action_top = 0;
-                        self.action_wheel = 0.0;
-                    }
+                KeyCmd::ToggleActions if self.selected_item().is_some() => {
+                    self.actions_open = true;
+                    self.action_sel = 0;
+                    self.action_top = 0;
+                    self.action_wheel = 0.0;
                 }
                 KeyCmd::DropScope => {
                     // Peel off one thing at a time: the type filter, then the folder.
@@ -351,11 +354,9 @@ impl SlothSearch {
                     self.sync_query();
                 }
                 KeyCmd::CycleFilter(d) => self.cycle_filter(d),
-                KeyCmd::Nth(i) => {
-                    if i < n {
-                        self.selected = i;
-                        self.run(Act::Open, i);
-                    }
+                KeyCmd::Nth(i) if i < n => {
+                    self.selected = i;
+                    self.run(Act::Open, i);
                 }
                 KeyCmd::Combo(c) if c == "Ctrl+," => {
                     open_settings();
@@ -453,6 +454,7 @@ impl SlothSearch {
             self.selected = i;
             self.armed = None;
         }
+        self.anchor = Some(i);
         self.user_moved = true;
         self.scroll_to_selected = true;
     }
@@ -591,7 +593,7 @@ impl SlothSearch {
         let travelled = ui.input(|i| i.pointer.press_origin().zip(i.pointer.hover_pos()).is_some_and(|(a, b)| a.distance(b) > 6.0));
 
         // Nothing but "Search the web" means nothing on this PC matched.
-        let searching = !self.query.trim().is_empty() || self.filter.is_some();
+        let searching = !self.query.trim().is_empty() || self.filter.is_some() || self.scope.is_some() || self.mode == Mode::Windows;
         let nothing = searching && sections.iter().all(|s| s.items.iter().all(|i| i.kind == Kind::Web));
         if nothing {
             let p = ui.painter();
@@ -657,12 +659,13 @@ impl SlothSearch {
             });
         self.sections = sections;
 
-        if let Some(i) = hovered {
-            if !self.actions_open && i != self.selected {
-                self.selected = i;
-                self.user_moved = true;
-                self.armed = None;
-            }
+        if let Some(i) = hovered
+            && !self.actions_open
+            && i != self.selected
+        {
+            self.selected = i;
+            self.user_moved = true;
+            self.armed = None;
         }
         let mods = ui.input(|i| i.modifiers);
         if let Some(item) = dragged {
@@ -680,8 +683,10 @@ impl SlothSearch {
             self.armed = None;
             if mods.ctrl {
                 self.toggle_mark(i);
+                self.anchor = Some(i);
             } else if mods.shift {
-                for j in self.selected.min(i)..=self.selected.max(i) {
+                let from = *self.anchor.get_or_insert(i);
+                for j in from.min(i)..=from.max(i) {
                     self.mark(j);
                 }
             } else {
@@ -764,12 +769,18 @@ impl SlothSearch {
     }
 
     fn texture(&mut self, key: &IconKey, px: u32) -> Option<egui::TextureId> {
+        let now = super::egui_ctx().cumulative_frame_nr();
         let slot = (key.clone(), px);
-        match self.textures.get(&slot) {
-            Some(IconState::Ready(t)) => Some(t.id()),
-            Some(_) => None,
+        match self.textures.get_mut(&slot) {
+            Some((state, used)) => {
+                *used = now;
+                match state {
+                    IconState::Ready(t) => Some(t.id()),
+                    _ => None,
+                }
+            }
             None => {
-                self.textures.insert(slot, IconState::Pending);
+                self.textures.insert(slot, (IconState::Pending, now));
                 // Requests dropped from a long backlog are asked again when next on screen.
                 for job in self.icons.request(key.clone(), px) {
                     self.textures.remove(&job);
@@ -789,7 +800,7 @@ impl SlothSearch {
                 if let Some(tex) = self.texture(key, px) {
                     let uv = Rect::from_min_max(pos2(0.0, 0.0), pos2(1.0, 1.0));
                     ui.painter().image(tex, rect, uv, Color32::WHITE);
-                } else if matches!(self.textures.get(&(key.clone(), px)), Some(IconState::Failed)) {
+                } else if matches!(self.textures.get(&(key.clone(), px)), Some((IconState::Failed, _))) {
                     let g = match kind {
                         Kind::Folder | Kind::Project => glyph::FOLDER,
                         Kind::File => glyph::DOCUMENT,
@@ -879,7 +890,7 @@ impl SlothSearch {
         let path = item.target.path().map(str::to_string);
         let ext = path.as_deref().map(extension).unwrap_or_default();
         let text_lines = match (&item.target, &path) {
-            (Target::Path { folder: false, .. }, Some(pth)) if is_texty(&ext) => self.text_preview(pth, item.size),
+            (Target::Path { folder: false, .. }, Some(pth)) if is_texty(&ext) => self.text_preview(pth, item.size, item.modified),
             _ => None,
         };
         if let Target::Calc { .. } = item.target {
@@ -968,11 +979,13 @@ impl SlothSearch {
             },
             Target::Project { path } => {
                 rows.push(("Where", tilde(path)));
-                if let Some(b) = projects::branch(path) {
-                    rows.push(("Branch", b));
-                }
-                if let Some(u) = projects::web_url(path) {
-                    rows.push(("Remote", u.trim_start_matches("https://").to_string()));
+                if let Some(c) = card.flatten() {
+                    if let Some(b) = &c.branch {
+                        rows.push(("Branch", b.clone()));
+                    }
+                    if let Some(u) = &c.remote {
+                        rows.push(("Remote", u.trim_start_matches("https://").to_string()));
+                    }
                 }
             }
             Target::Window { exe, .. } => {
@@ -1076,8 +1089,9 @@ impl SlothSearch {
         detail_rows(&p, pal, rect, y + 2.0, rows);
     }
 
-    fn text_preview(&mut self, path: &str, size: Option<u64>) -> Option<Vec<String>> {
-        if let Some(v) = self.text_previews.get(path) {
+    fn text_preview(&mut self, path: &str, size: Option<u64>, modified: Option<u64>) -> Option<Vec<String>> {
+        let key = (path.to_string(), modified);
+        if let Some(v) = self.text_previews.get(&key) {
             return v.clone();
         }
         // Local drives only; a network share could stall the UI.
@@ -1099,7 +1113,7 @@ impl SlothSearch {
         if self.text_previews.len() > 300 {
             self.text_previews.clear();
         }
-        self.text_previews.insert(path.to_string(), lines.clone());
+        self.text_previews.insert(key, lines.clone());
         lines
     }
 
@@ -1109,6 +1123,9 @@ impl SlothSearch {
         }
         let local = crate::util::is_local_drive(path);
         let n = local.then(|| std::fs::read_dir(path).ok().map(|d| d.take(1000).count())).flatten();
+        if self.folder_counts.len() > 300 {
+            self.folder_counts.clear();
+        }
         self.folder_counts.insert(path.to_string(), n);
         n
     }
@@ -1121,10 +1138,10 @@ impl SlothSearch {
         let cy = rect.center().y;
         let left = rect.left() + 20.0;
 
-        if let Some((_, t, _)) = &self.toast {
-            if t.elapsed() > Duration::from_millis(2200) {
-                self.toast = None;
-            }
+        if let Some((_, t, _)) = &self.toast
+            && t.elapsed() > Duration::from_millis(2200)
+        {
+            self.toast = None;
         }
         if self.armed.as_ref().is_some_and(|(_, t)| t.elapsed() > Duration::from_secs(4)) {
             self.armed = None;
@@ -1144,10 +1161,19 @@ impl SlothSearch {
             (glyph::CHECK, format!("{n} selected \u{00B7} drag them out, Ctrl+Shift+F copies, Ctrl+Delete recycles \u{00B7} Esc clears"), pal.accent_text)
         } else if let Some(w) = &self.warning {
             (glyph::WARNING, w.clone(), pal.warn)
-        } else if self.index_age == Some(None) {
+        } else if self.health == Some(Health::NotRunning) && self.everything_missing {
+            (glyph::WARNING, "File search needs Everything: winget install voidtools.Everything".into(), pal.warn)
+        } else if self.health == Some(Health::Indexing) {
+            (glyph::WARNING, "Everything is still building its index — file results will fill in".into(), pal.warn)
+        } else if self.health == Some(Health::NotRunning) {
             (glyph::WARNING, "Everything isn't running — file results are off. Search \u{201C}restart everything\u{201D}".into(), pal.warn)
-        } else if let Some(Some(age)) = self.index_age.filter(|a| a.is_some_and(|s| s > 15 * 60)) {
-            (glyph::WARNING, format!("Everything's index looks stuck ({} since the last change)", human_age(now_secs() - age).replace(" ago", "")), pal.warn)
+        } else if let Some(Health::Ready(age)) = self.health.filter(|h| matches!(h, Health::Ready(s) if *s > 15 * 60)) {
+            let stale = if age >= 2_592_000 {
+                format!("{} days", age / 86_400)
+            } else {
+                human_age(now_secs().saturating_sub(age)).replace(" ago", "")
+            };
+            (glyph::WARNING, format!("Everything's index looks stuck ({stale} since the last change)"), pal.warn)
         } else if let Some(f) = self.effective().0 {
             (glyph::FILTER, format!("Showing {} \u{00B7} Ctrl+Tab cycles types \u{00B7} Backspace clears", f.label), pal.faint)
         } else if self.scope.is_some() {
@@ -1174,7 +1200,7 @@ impl SlothSearch {
             x -= 14.0;
             p.vline(x, (cy - 8.0)..=(cy + 8.0), Stroke::new(1.0, pal.divider));
             x -= 12.0;
-            let primary = launch::actions(item, self.scope.as_ref()).into_iter().next().map(|a| a.label).unwrap_or_default();
+            let primary = launch::primary_label(item, self.scope.as_ref());
             x = keycaps(&p, pal, x, cy, &["\u{21B5}"]);
             let g = p.layout_no_wrap(primary, semibold(12.0), pal.text);
             x -= g.size().x + 8.0;

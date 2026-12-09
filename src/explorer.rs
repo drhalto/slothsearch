@@ -37,7 +37,7 @@ fn browser_for(frame: isize) -> Option<IShellBrowser> {
         for i in 0..count {
             let Ok(disp) = windows.Item(&VARIANT::from(i)) else { continue };
             let Ok(web) = disp.cast::<IWebBrowser2>() else { continue };
-            if web.HWND().ok().map(|h| h.0 as isize) != Some(frame) {
+            if web.HWND().ok().map(|h| h.0) != Some(frame) {
                 continue;
             }
             let Ok(sp) = web.cast::<IServiceProvider>() else { continue };

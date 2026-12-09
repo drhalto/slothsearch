@@ -76,7 +76,7 @@ pub fn contrast(a: Rgb, b: Rgb) -> f32 {
     (la.max(lb) + 0.05) / (la.min(lb) + 0.05)
 }
 
-/// `#abc`, `#aabbcc` or `rgb(1, 2, 3)` as typed in the search box.
+/// `#abc`, `#aabbcc`, `rgb(1, 2, 3)` or `hsl(210, 100%, 50%)` as typed in the search box.
 pub fn parse(q: &str) -> Option<Rgb> {
     let q = q.trim();
     if let Some(h) = q.strip_prefix('#') {
@@ -90,9 +90,41 @@ pub fn parse(q: &str) -> Option<Rgb> {
             _ => None,
         };
     }
-    let inner = q.to_ascii_lowercase().strip_prefix("rgb(")?.strip_suffix(')')?.to_string();
-    let v: Vec<u8> = inner.split([',', ' ']).filter(|s| !s.is_empty()).map(|s| s.trim().parse().ok()).collect::<Option<_>>()?;
-    (v.len() == 3).then(|| [v[0], v[1], v[2]])
+    let lower = q.to_ascii_lowercase();
+    if let Some(inner) = lower.strip_prefix("rgb(").and_then(|s| s.strip_suffix(')')) {
+        let v: Vec<u8> = inner.split([',', ' ']).filter(|s| !s.is_empty()).map(|s| s.trim().parse().ok()).collect::<Option<_>>()?;
+        return (v.len() == 3).then(|| [v[0], v[1], v[2]]);
+    }
+    if let Some(inner) = lower.strip_prefix("hsl(").and_then(|s| s.strip_suffix(')')) {
+        let parts: Vec<&str> = inner.split([',', ' ']).filter(|s| !s.is_empty()).collect();
+        if parts.len() != 3 {
+            return None;
+        }
+        let h: f32 = parts[0].trim_end_matches("deg").parse().ok()?;
+        let s: f32 = parts[1].strip_suffix('%')?.parse().ok()?;
+        let l: f32 = parts[2].strip_suffix('%')?.parse().ok()?;
+        if !h.is_finite() || !(0.0..=100.0).contains(&s) || !(0.0..=100.0).contains(&l) {
+            return None;
+        }
+        return Some(from_hsl(h, s / 100.0, l / 100.0));
+    }
+    None
+}
+
+fn from_hsl(h: f32, s: f32, l: f32) -> Rgb {
+    let h = h.rem_euclid(360.0);
+    let c = (1.0 - (2.0 * l - 1.0).abs()) * s;
+    let x = c * (1.0 - ((h / 60.0) % 2.0 - 1.0).abs());
+    let m = l - c / 2.0;
+    let (r, g, b) = match h {
+        h if h < 60.0 => (c, x, 0.0),
+        h if h < 120.0 => (x, c, 0.0),
+        h if h < 180.0 => (0.0, c, x),
+        h if h < 240.0 => (0.0, x, c),
+        h if h < 300.0 => (x, 0.0, c),
+        _ => (c, 0.0, x),
+    };
+    [r, g, b].map(|v| ((v + m).clamp(0.0, 1.0) * 255.0).round() as u8)
 }
 
 // -----------------------------------------------------------------------------------
@@ -134,7 +166,8 @@ pub fn shades(c: Rgb) -> Vec<Mate> {
         let to = (l + step).clamp(0.06, 0.99);
         let rgb = from_oklch(to, ch, h);
         // A step squashed against white or black either doesn't move or repeats the last.
-        if (to - l).abs() >= 0.03 && rgb != c && out.last().is_none_or(|m| m.rgb != rgb) {
+        // Black has nothing darker and white nothing lighter: the clamp would step the wrong way.
+        if (to - l) * step >= 0.03 * step.abs() && rgb != c && out.last().is_none_or(|m| m.rgb != rgb) {
             out.push(Mate { rgb, role });
         }
     }
@@ -441,6 +474,11 @@ mod tests {
         assert_eq!(parse("#1A2b3C"), Some([0x1A, 0x2B, 0x3C]));
         assert_eq!(parse(" rgb(10, 20, 30) "), Some([10, 20, 30]));
         assert_eq!(parse("RGB(10 20 30)"), Some([10, 20, 30]));
+        assert_eq!(parse("hsl(0, 100%, 50%)"), Some([255, 0, 0]));
+        assert_eq!(parse("hsl(210 100% 50%)"), Some([0, 128, 255]));
+        assert_eq!(parse("hsl(120deg, 100%, 25%)"), Some([0, 128, 0]));
+        assert_eq!(parse("hsl(0, 150%, 50%)"), None);
+        assert_eq!(parse("hsl(0, 50, 50)"), None);
         assert_eq!(parse("#12345"), None);
         assert_eq!(parse("#ggg"), None);
         assert_eq!(parse("rgb(300, 0, 0)"), None);
@@ -500,6 +538,9 @@ mod tests {
             assert!(s.iter().all(|m| m.rgb != c));
         }
         assert_eq!(shades([0x3B, 0x82, 0xF6]).len(), 4);
+        // Nothing is darker than black or lighter than white.
+        assert!(shades([0; 3]).iter().all(|m| m.role.contains("ighter")));
+        assert!(shades([255; 3]).iter().all(|m| m.role.contains("arker")));
         // The ramp puts the color itself in the middle.
         let blue = [0x3B, 0x82, 0xF6];
         let r = ramp(blue);

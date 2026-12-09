@@ -175,6 +175,14 @@ fn expand(mut c: Config) -> Config {
     for e in &mut c.exclude {
         *e = e.replace("%USERPROFILE%", &home);
     }
+    let notes = c.notes.trim();
+    if let Some(rest) = notes.strip_prefix("~/").or_else(|| notes.strip_prefix("~\\")) {
+        c.notes = format!("{home}\\{rest}");
+    } else if notes == "~" {
+        c.notes = home;
+    } else if notes.contains("%USERPROFILE%") {
+        c.notes = notes.replace("%USERPROFILE%", &home);
+    }
     c
 }
 
@@ -265,6 +273,12 @@ mod tests {
         std::fs::remove_file(&p).unwrap();
         assert_eq!(read(&p).unwrap().0.hotkey, "Alt+Space");
         assert_eq!(std::fs::read_to_string(&p).unwrap(), DEFAULT);
+
+        // Notes path expands ~ and %USERPROFILE%.
+        std::fs::write(&p, "notes = \"~/Notes\"\n").unwrap();
+        assert_eq!(read(&p).unwrap().0.notes, format!("{}\\Notes", crate::util::home()));
+        std::fs::write(&p, "notes = '%USERPROFILE%\\Vault'\n").unwrap();
+        assert_eq!(read(&p).unwrap().0.notes, format!("{}\\Vault", crate::util::home()));
         std::fs::remove_dir_all(&dir).unwrap();
     }
 }

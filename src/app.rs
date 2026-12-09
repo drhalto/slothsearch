@@ -14,14 +14,14 @@ use raw_window_handle::{HasWindowHandle, RawWindowHandle};
 use crate::apps::{self, App};
 use crate::commands::{self, AppCmd};
 use crate::config;
-use crate::everything::{self, Error, Results};
+use crate::everything::{self, Error, Health, Results};
 use crate::explorer::Scope;
 use crate::history::History;
 use crate::icons::{self, Image};
 use crate::launch::{self, Act, Outcome};
 use crate::model::{Icon, IconKey, Item, Kind, Section, Target, glyph};
 use crate::projectcard;
-use crate::projects::{self, Project};
+use crate::projects::Project;
 use crate::search::Engine;
 use crate::shell::{self, Event as ShellEvent, MARGIN, Mode, TrayCmd, WIN_W};
 use crate::snip::Outcome as Snipped;
@@ -45,8 +45,8 @@ pub enum Msg {
     Projects(Vec<Project>),
     Files(everything::Response),
     Icon(IconKey, u32, Option<Image>),
-    /// Age in seconds of the newest change Everything knows about; None if it isn't running.
-    Health(Option<u64>),
+    /// Whether Everything is running, still indexing, or ready (and how fresh).
+    Health(everything::Health),
     /// The color picker closed: the color, or None if it was cancelled.
     Picked(Option<crate::colorpick::Rgb>),
     /// The snipper closed: None if cancelled, else what it made or what went wrong.
@@ -163,7 +163,8 @@ pub struct SlothSearch {
     engine: Engine,
     everything: Sender<everything::Job>,
     icons: icons::Loader,
-    textures: HashMap<(IconKey, u32), IconState>,
+    /// Icons and thumbnails, each with the frame it was last drawn on.
+    textures: HashMap<(IconKey, u32), (IconState, u64)>,
     pal: Palette,
 
     query: String,
@@ -183,6 +184,9 @@ pub struct SlothSearch {
     sections: Vec<Section>,
     flat: Vec<(usize, usize)>,
     selected: usize,
+    /// Where a Shift+click range starts: the row last picked by key or click, not the
+    /// one the pointer happens to be over.
+    anchor: Option<usize>,
     user_moved: bool,
     scroll_to_selected: bool,
     last_pointer: Option<Pos2>,
@@ -208,7 +212,10 @@ pub struct SlothSearch {
     boot_frames: u8,
     hiding: u8,
     shown_at: Instant,
-    hidden_at: Instant,
+    /// When the launcher was last hidden; None until it has been. (Not "an hour before
+    /// start": an Instant can't go back past boot, and that subtraction panicked for the
+    /// first hour after a restart, so the app never came up at login.)
+    hidden_at: Option<Instant>,
     had_focus: bool,
     focus_input: bool,
     select_all: bool,
@@ -216,13 +223,15 @@ pub struct SlothSearch {
     toast: Option<(String, Instant, bool)>,
     armed: Option<(String, Instant)>,
     warning: Option<String>,
-    index_age: Option<Option<u64>>,
+    health: Option<everything::Health>,
+    /// Everything isn't running because it isn't on this PC at all.
+    everything_missing: bool,
     health_at: Option<Instant>,
     apps_at: Option<Instant>,
     projects_at: Option<Instant>,
     cfg_mtime: Option<SystemTime>,
 
-    text_previews: HashMap<String, Option<Vec<String>>>,
+    text_previews: HashMap<(String, Option<u64>), Option<Vec<String>>>,
     folder_counts: HashMap<String, Option<usize>>,
     /// Preview cards for repos and noted folders, by path; the thread that builds them;
     /// and which folders have a project note.
@@ -328,6 +337,7 @@ impl SlothSearch {
             sections: Vec::new(),
             flat: Vec::new(),
             selected: 0,
+            anchor: None,
             user_moved: false,
             scroll_to_selected: false,
             last_pointer: None,
@@ -346,14 +356,15 @@ impl SlothSearch {
             boot_frames: 0,
             hiding: 0,
             shown_at: Instant::now(),
-            hidden_at: Instant::now() - Duration::from_secs(3600),
+            hidden_at: None,
             had_focus: false,
             focus_input: false,
             select_all: false,
             toast: None,
             armed: None,
             warning: cfg_err,
-            index_age: None,
+            health: None,
+            everything_missing: false,
             health_at: None,
             apps_at: None,
             projects_at: None,
@@ -400,7 +411,7 @@ impl SlothSearch {
             let _ = self.everything.send(everything::Job::Projects);
         }
         // Which folders have notes, so they're known before one is selected.
-        let _ = self.card_builder.send(projectcard::Job::Index { notes: self.engine.cfg.notes.clone() });
+        let _ = self.card_builder.send(projectcard::Job::Index { notes: self.engine.cfg.notes.clone(), force });
     }
 
     fn check_health(&mut self) {
@@ -427,7 +438,12 @@ impl SlothSearch {
             }
         };
         shell::update_settings(&cfg.hotkey, &cfg.switcher_hotkey, cfg.explorer_scope);
-        self.pal = theme::palette(theme::wants_dark(&cfg.theme));
+        let pal = theme::palette(theme::wants_dark(&cfg.theme));
+        if pal.dark != self.pal.dark {
+            // The page in the preview was drawn for the other theme.
+            self.web.invalidate();
+        }
+        self.pal = pal;
         if cfg.notes != self.engine.cfg.notes {
             self.cards.clear();
         }
@@ -477,9 +493,15 @@ impl SlothSearch {
                 }
                 style(ctx, &self.pal);
                 self.engine.wins = wins;
-                let fresh = self.hidden_at.elapsed() > Duration::from_secs(90) || scope != self.scope || mode != self.mode;
-                if self.hidden_at.elapsed() > Duration::from_secs(90) {
+                let long_gone = self.hidden_at.is_none_or(|t| t.elapsed() > Duration::from_secs(90));
+                let fresh = long_gone || scope != self.scope || mode != self.mode;
+                if long_gone {
                     self.marked.clear();
+                    self.folder_counts.clear();
+                }
+                // If reopened during the 2-frame hide before an overlay spawned, cancel that pending launch.
+                if self.overlay_start.take().is_some() {
+                    self.away = None;
                 }
                 if fresh || scope.is_some() {
                     self.query.clear();
@@ -540,6 +562,16 @@ impl SlothSearch {
             }
             Msg::Files(r) => {
                 if r.id == self.req_id {
+                    if r.results.iter().any(|x| matches!(x, Err(Error::NotRunning))) {
+                        self.everything_missing = !launch::everything_installed();
+                        self.health = Some(Health::NotRunning);
+                    } else if r.results.iter().any(Result::is_ok)
+                        && matches!(self.health, Some(Health::NotRunning | Health::Indexing))
+                    {
+                        self.health = None;
+                        self.health_at = None;
+                        self.check_health();
+                    }
                     self.files = r.results;
                     self.files_ms = r.elapsed.as_millis();
                     self.pending_since = None;
@@ -555,9 +587,14 @@ impl SlothSearch {
                     }
                     None => IconState::Failed,
                 };
-                self.textures.insert((key, size), state);
+                let now = ctx.cumulative_frame_nr();
+                self.textures.insert((key, size), (state, now));
+                self.trim_textures(now);
             }
-            Msg::Health(age) => self.index_age = Some(age),
+            Msg::Health(h) => {
+                self.everything_missing = h == everything::Health::NotRunning && !launch::everything_installed();
+                self.health = Some(h);
+            }
             Msg::Picked(color) => {
                 let mut r = self.away.take().unwrap_or_default();
                 if let Some(c) = color {
@@ -623,6 +660,8 @@ impl SlothSearch {
     /// Steps the launcher aside for a screen tool, remembering what it showed.
     fn start_overlay(&mut self, which: Overlay) {
         if self.away.is_some() {
+            let why = if crate::record::active() { "Stop the recording first" } else { "Another screen tool is open" };
+            self.toast = Some((why.into(), Instant::now(), true));
             return;
         }
         self.away = Some(Restore {
@@ -730,10 +769,17 @@ impl SlothSearch {
         if context_changed {
             self.files.clear();
         }
-        let terms: Vec<String> = rest.to_lowercase().split_whitespace().map(String::from).collect();
+        let apostrophe_free = !crate::search::is_everything_syntax(&rest);
+        let strip_ap = |s: &str| s.replace(['\'', '\u{2019}'], "");
+        let terms: Vec<String> = rest
+            .to_lowercase()
+            .split_whitespace()
+            .map(|t| if apostrophe_free { strip_ap(t) } else { t.to_string() })
+            .collect();
         for r in self.files.iter_mut().flatten() {
             r.hits.retain(|h| {
                 let n = h.name.to_lowercase();
+                let n = if apostrophe_free { strip_ap(&n) } else { n };
                 terms.iter().all(|t| n.contains(t.as_str()))
             });
         }
@@ -784,6 +830,26 @@ impl SlothSearch {
             .unwrap_or(0);
         self.action_sel = 0;
         self.action_top = 0;
+        self.anchor = None;
+    }
+
+    /// Keeps icon memory bounded: past a cap, the ones drawn longest ago go (never one
+    /// drawn this frame). Big thumbnails are a quarter megabyte each, so far fewer stay.
+    fn trim_textures(&mut self, now: u64) {
+        for (big, cap) in [(false, 1500usize), (true, 96)] {
+            let mut ages: Vec<(u64, (IconKey, u32))> =
+                self.textures.iter().filter(|((_, px), _)| (*px > 48) == big).map(|(k, (_, used))| (*used, k.clone())).collect();
+            if ages.len() <= cap {
+                continue;
+            }
+            ages.sort_by_key(|a| a.0);
+            let extra = ages.len() - cap * 3 / 4;
+            for (used, key) in ages.into_iter().take(extra) {
+                if used < now {
+                    self.textures.remove(&key);
+                }
+            }
+        }
     }
 
     fn selected_item(&self) -> Option<&Item> {
@@ -896,21 +962,22 @@ impl SlothSearch {
         }
 
         // Restart / shut down / sign out need a second Enter.
-        if act == Act::Open {
-            if let Target::Command { id } = &item.target {
-                if let Some(c) = commands::find(id) {
-                    if c.confirm && !self.armed.as_ref().is_some_and(|(a, t)| a == id && t.elapsed() < Duration::from_secs(4)) {
-                        self.armed = Some((id.clone(), Instant::now()));
-                        return;
-                    }
-                }
-            }
+        if act == Act::Open
+            && let Target::Command { id } = &item.target
+            && let Some(c) = commands::find(id)
+            && c.confirm
+            && !self.armed.as_ref().is_some_and(|(a, t)| a == id && t.elapsed() < Duration::from_secs(4))
+        {
+            self.armed = Some((id.clone(), Instant::now()));
+            return;
         }
         self.armed = None;
 
         let env = launch::Env { scope: self.scope.as_ref(), web_search: &self.engine.cfg.web_search };
         let outcome = launch::run(act, &item, &env);
-        if !matches!(outcome, Outcome::Error(_) | Outcome::Forget) && act != Act::CloseWindow {
+        // "Show all N matches in Everything" is a search, not a place to come back to.
+        let passing = matches!(&item.target, Target::Url { url } if url.starts_with("everything:"));
+        if !matches!(outcome, Outcome::Error(_) | Outcome::Forget) && act != Act::CloseWindow && !passing {
             self.engine.history.record(&item, &self.query);
         }
         match outcome {
@@ -929,11 +996,11 @@ impl SlothSearch {
                 self.focus_input = true;
             }
         }
-        if act == Act::CloseWindow {
-            if let Target::Window { hwnd, .. } = item.target {
-                self.engine.wins.retain(|w| w.hwnd != hwnd);
-                self.built = None;
-            }
+        if act == Act::CloseWindow
+            && let Target::Window { hwnd, .. } = item.target
+        {
+            self.engine.wins.retain(|w| w.hwnd != hwnd);
+            self.built = None;
         }
     }
 
@@ -951,10 +1018,10 @@ impl SlothSearch {
     }
 
     fn mark(&mut self, flat_index: usize) {
-        if let Some(p) = self.path_at(flat_index) {
-            if !self.is_marked(&p) {
-                self.marked.push(p);
-            }
+        if let Some(p) = self.path_at(flat_index)
+            && !self.is_marked(&p)
+        {
+            self.marked.push(p);
         }
     }
 
@@ -1034,6 +1101,10 @@ impl SlothSearch {
                 self.cfg_mtime = None;
                 self.reload_config_if_changed();
                 self.textures.clear();
+                self.text_previews.clear();
+                self.folder_counts.clear();
+                self.cards.clear();
+                self.web.invalidate();
                 self.toast = say("Reloading apps, projects and settings");
                 self.health_at = None;
                 self.built = None;
@@ -1047,10 +1118,14 @@ impl SlothSearch {
                 self.toast = say(if on { "SlothSearch will start at login" } else { "SlothSearch won't start at login" });
             }
             AppCmd::RestartEverything => {
-                std::thread::spawn(launch::restart_everything);
-                self.index_age = None;
-                self.health_at = None;
-                self.toast = say("Restarting Everything — results return in a few seconds");
+                if launch::everything_installed() {
+                    std::thread::spawn(launch::restart_everything);
+                    self.health = None;
+                    self.health_at = None;
+                    self.toast = say("Restarting Everything — results return in a few seconds");
+                } else {
+                    self.toast = Some(("Everything isn't installed: winget install voidtools.Everything".into(), Instant::now(), true));
+                }
             }
             AppCmd::ClearHistory => {
                 self.engine.history = History::default();
@@ -1195,8 +1270,7 @@ pub fn open_settings() {
         let _ = config::load();
     }
     let p = path.to_string_lossy().into_owned();
-    let code = format!(r"{}\Programs\Microsoft VS Code\Code.exe", std::env::var("LOCALAPPDATA").unwrap_or_default());
-    if std::path::Path::new(&code).exists() && std::process::Command::new(code).arg(&p).spawn().is_ok() {
+    if launch::editor(&p) {
         return;
     }
     if !launch::shell(None, &p, None) {

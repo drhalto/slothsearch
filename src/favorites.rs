@@ -31,16 +31,16 @@ pub fn short_url(url: &str) -> String {
 
 impl Favorites {
     pub fn load() -> Favorites {
-        std::fs::read_to_string(path()).ok().and_then(|t| serde_json::from_str(&t).ok()).unwrap_or_default()
+        crate::util::load_json(&path())
     }
 
     fn save(&self) {
         let p = path();
         let tmp = p.with_extension("json.tmp");
-        if let Ok(text) = serde_json::to_string_pretty(self) {
-            if std::fs::write(&tmp, text).is_ok() {
-                let _ = std::fs::rename(&tmp, &p);
-            }
+        if let Ok(text) = serde_json::to_string_pretty(self)
+            && std::fs::write(&tmp, text).is_ok()
+        {
+            let _ = std::fs::rename(&tmp, &p);
         }
     }
 
@@ -83,11 +83,14 @@ impl Favorites {
         }
     }
 
-    pub fn rename(&mut self, item: &Item, title: &str) {
+    pub fn rename(&mut self, item: &Item, title: &str) -> bool {
         let title = title.trim();
         if let (Some(i), false) = (self.position(item), title.is_empty()) {
             self.items[i].title = title.to_string();
             self.save();
+            true
+        } else {
+            false
         }
     }
 }

@@ -52,7 +52,8 @@ pub fn is_everything_syntax(q: &str) -> bool {
         || q.contains('>')
         || q.split_whitespace().any(|t| {
             t.starts_with('!')
-                || t.split_once(':').is_some_and(|(k, _)| k.len() > 1 && k.chars().all(|c| c.is_ascii_alphanumeric() || c == '-'))
+                // "ext:pdf" is an Everything function; "re:" at the end of a word is just text.
+                || t.split_once(':').is_some_and(|(k, v)| !v.is_empty() && k.len() > 1 && k.chars().all(|c| c.is_ascii_alphanumeric() || c == '-'))
         })
 }
 
@@ -63,25 +64,59 @@ pub fn as_url(q: &str, local_domains: &[String]) -> Option<String> {
     if q.contains(char::is_whitespace) || q.len() < 4 {
         return None;
     }
-    if q.starts_with("http://") || q.starts_with("https://") {
-        return Some(q.to_string());
+    let lower = q.to_ascii_lowercase();
+    if let Some(rest) = lower.strip_prefix("http://").or_else(|| lower.strip_prefix("https://")) {
+        let host = rest.split(['/', '?', '#']).next().unwrap_or("");
+        return (!host.is_empty()).then(|| q.to_string());
     }
-    if let Some(rest) = q.strip_prefix("localhost:") {
-        if rest.split('/').next().is_some_and(|p| !p.is_empty() && p.chars().all(|c| c.is_ascii_digit())) {
-            return Some(format!("http://{q}"));
-        }
-    }
-    let host = q.split('/').next()?;
-    let tld = host.rsplit('.').next()?;
-    let labels_ok = host.split('.').count() >= 2 && host.split('.').all(|l| !l.is_empty() && l.chars().all(|c| c.is_ascii_alphanumeric() || c == '-'));
-    let known = matches!(
-        tld,
-        "com" | "org" | "net" | "io" | "dev" | "ai" | "app" | "edu" | "gov" | "us" | "co" | "me" | "so" | "sh" | "gg" | "tv" | "xyz" | "info" | "uk" | "de" | "ca" | "local"
-    );
-    if labels_ok && local_domains.iter().any(|d| d.trim_start_matches('.').eq_ignore_ascii_case(tld)) {
+    if let Some(rest) = lower.strip_prefix("localhost:")
+        && rest.split(['/', '?', '#']).next().is_some_and(|p| !p.is_empty() && p.chars().all(|c| c.is_ascii_digit()))
+    {
         return Some(format!("http://{q}"));
     }
+    let authority = q.split(['/', '?', '#']).next()?;
+    let (host, port) = match authority.split_once(':') {
+        Some((h, p)) if !p.is_empty() && p.chars().all(|c| c.is_ascii_digit()) => (h, Some(p)),
+        Some(_) => return None,
+        None => (authority, None),
+    };
+    let tld = host.rsplit('.').next()?.to_ascii_lowercase();
+    let labels_ok = host.split('.').count() >= 2 && host.split('.').all(|l| !l.is_empty() && l.chars().all(|c| c.is_ascii_alphanumeric() || c == '-'));
+    let known = matches!(
+        tld.as_str(),
+        "com" | "org" | "net" | "io" | "dev" | "ai" | "app" | "edu" | "gov" | "us" | "co" | "me" | "so" | "sh" | "gg" | "tv" | "xyz" | "info" | "uk" | "de" | "ca" | "local"
+    );
+    if labels_ok && local_domains.iter().any(|d| d.trim_start_matches('.').eq_ignore_ascii_case(&tld)) {
+        return Some(format!("http://{q}"));
+    }
+    let _ = port;
     (labels_ok && known).then(|| format!("https://{q}"))
+}
+
+/// True when `q` is unmistakably a web/local URL (scheme or localhost:port) that can never
+/// match a Windows file name, so Everything doesn't need to be queried.
+fn is_explicit_url(q: &str) -> bool {
+    let lower = q.trim().to_ascii_lowercase();
+    if lower.contains(char::is_whitespace) {
+        return false;
+    }
+    lower.starts_with("http://")
+        || lower.starts_with("https://")
+        || lower
+            .strip_prefix("localhost:")
+            .and_then(|rest| rest.split(['/', '?', '#']).next())
+            .is_some_and(|p| !p.is_empty() && p.chars().all(|c| c.is_ascii_digit()))
+}
+
+/// A bare `name.ending` that `as_url` reads as an address but could just as well be a
+/// file: no scheme, path or port, and not one of the endings nobody names files with.
+fn looks_like_file_name(q: &str, local_domains: &[String]) -> bool {
+    let q = q.trim();
+    let Some((_, ending)) = q.rsplit_once('.') else { return false };
+    let ending_l = ending.to_ascii_lowercase();
+    !q.contains(['/', ':', '?', '#'])
+        && !matches!(ending_l.as_str(), "com" | "org" | "net" | "edu" | "gov")
+        && !local_domains.iter().any(|d| d.trim_start_matches('.').eq_ignore_ascii_case(&ending_l))
 }
 
 pub fn web_search_url(template: &str, q: &str) -> String {
@@ -192,10 +227,10 @@ impl Engine {
                     return Some((86.0, starts[..n].iter().map(|&s| s as u32).collect()));
                 }
             }
-            if n >= 2 {
-                if let Some(i) = find(&t, a, 0) {
-                    return Some((64.0, (i as u32..(i + n) as u32).collect()));
-                }
+            if n >= 2
+                && let Some(i) = find(&t, a, 0)
+            {
+                return Some((64.0, (i as u32..(i + n) as u32).collect()));
             }
             if n < 3 {
                 return None;
@@ -238,7 +273,7 @@ impl Engine {
         };
         // ...and they start where a word starts ("blndr" -> Blender, not "roost" -> MicROsOft STore).
         let anchored = hl.first().is_some_and(|&f| starts.contains(&(f as usize)));
-        (quality > 0.45 && span <= qlen * 2 + 1 && anchored).then(|| (28.0 + 22.0 * quality, hl))
+        (quality > 0.45 && span <= qlen * 2 + 1 && anchored).then_some((28.0 + 22.0 * quality, hl))
     }
 
     // -----------------------------------------------------------------------------------
@@ -261,10 +296,10 @@ impl Engine {
                 continue;
             };
             let frag = body.trim_matches('"').to_lowercase();
-            if let Some(sl) = &scope_l {
-                if wild_contains(sl, &frag) || frag.starts_with(sl.as_str()) {
-                    continue;
-                }
+            if let Some(sl) = &scope_l
+                && (wild_contains(sl, &frag) || frag.starts_with(sl.as_str()))
+            {
+                continue;
             }
             let plain = frag.contains('\\')
                 && !frag.contains(['?', '|', '<', '>'])
@@ -286,25 +321,32 @@ impl Engine {
     }
 
     pub fn searches(&self, q: &str, scope: Option<&Scope>, filter: Option<&Filter>) -> Vec<Search> {
-        let q = q.trim();
+        let q = for_everything(q);
+        let q = q.as_str();
+        // Sent in place of the words as typed, so "whats new" also finds "What's New".
+        let loose = with_apostrophes(q).unwrap_or_else(|| q.to_string());
         let (_, remote) = self.exclusions(q, scope);
         let date = everything::SORT_DATE_MODIFIED_DESC;
         if let Some(f) = filter {
             // Apps, windows, projects and commands don't need Everything at all.
             let Some(term) = filters::everything_term(f) else { return Vec::new() };
             let base = scope.map(|s| format!("\"{}\\\"", s.path.trim_end_matches('\\'))).unwrap_or_default();
-            return vec![Search { text: format!("{base} {q} {term} {remote}"), max: 1500, sort: date }];
+            return vec![Search { text: format!("{base} {loose} {term} {remote}"), max: 1500, sort: date }];
         }
         if let Some(s) = scope {
             let base = format!("\"{}\\\"", s.path.trim_end_matches('\\'));
-            return vec![Search { text: format!("{base} {q} {remote}"), max: 1500, sort: date }];
+            return vec![Search { text: format!("{base} {loose} {remote}"), max: 1500, sort: date }];
         }
-        // Math and colors answer themselves (and `#hex` is a slow, empty Everything query).
-        if q.is_empty() || calc::eval(q).is_some_and(|_| !q.chars().any(char::is_alphabetic)) || crate::colorpick::parse(q).is_some() {
+        // Math, colors and explicit URLs answer themselves (and `#hex` / `https://` are slow, empty Everything queries).
+        if q.is_empty()
+            || is_explicit_url(q)
+            || calc::eval(q).is_some_and(|_| !q.chars().any(char::is_alphabetic))
+            || crate::colorpick::parse(q).is_some()
+        {
             return Vec::new();
         }
         // Plenty of hits, because exclusions are applied after they come back.
-        let mut v = vec![Search { text: format!("{q} {remote}"), max: 1500, sort: date }];
+        let mut v = vec![Search { text: format!("{loose} {remote}"), max: 1500, sort: date }];
         let simple = !is_everything_syntax(q) && !q.contains(' ');
         if simple && q.chars().count() >= 2 {
             // Name-prefix matches can be old; ask for them separately so they aren't
@@ -327,7 +369,26 @@ impl Engine {
         item.size = hit.size;
         item.modified = hit.modified;
 
-        let name_match = if q.is_empty() || raw_order { None } else { self.score_text(&strip_syntax(q), &hit.name) };
+        let name_match = if q.is_empty() || raw_order {
+            None
+        } else {
+            let typed = strip_syntax(q);
+            let direct = self.score_text(&typed, &hit.name);
+            // "whats new" for "What's New", and a straight apostrophe for a curly one:
+            // also match both with their apostrophes taken out, and keep the better.
+            if hit.name.contains(APOSTROPHES) {
+                let kept: Vec<u32> = hit.name.chars().enumerate().filter(|(_, c)| !APOSTROPHES.contains(c)).map(|(i, _)| i as u32).collect();
+                let bare = self.score_text(&typed.replace(APOSTROPHES, ""), &hit.name.replace(APOSTROPHES, ""));
+                // Highlights point into the name as written.
+                let bare = bare.map(|(s, hl)| (s, hl.into_iter().filter_map(|i| kept.get(i as usize).copied()).collect::<Vec<u32>>()));
+                match (direct, bare) {
+                    (Some(d), Some(b)) => Some(if b.0 > d.0 { b } else { d }),
+                    (d, b) => d.or(b),
+                }
+            } else {
+                direct
+            }
+        };
         let mut score = match &name_match {
             Some((s, _)) => *s,
             // Matched by path or Everything syntax, not by name.
@@ -338,7 +399,7 @@ impl Engine {
             item.hl = hl;
             // A whole-stem match ("readme" for README.md) is as good as exact.
             let stem = hit.name.rsplit_once('.').map_or(hit.name.as_str(), |(s, _)| s);
-            if !hit.folder && stem.eq_ignore_ascii_case(q.trim()) {
+            if !hit.folder && stem.replace(APOSTROPHES, "").eq_ignore_ascii_case(&q.trim().replace(APOSTROPHES, "")) {
                 score = score.max(96.0);
             }
         }
@@ -595,8 +656,10 @@ impl Engine {
             for it in &mut items {
                 // Show paths relative to the Explorer folder.
                 if let Target::Path { path, .. } = &it.target {
-                    let rel = parent(path).get(s.path.trim_end_matches('\\').len()..).unwrap_or("").trim_start_matches('\\');
-                    it.subtitle = if rel.is_empty() { String::new() } else { rel.to_string() };
+                    let rel = crate::util::strip_path_prefix(parent(path), &s.path)
+                        .unwrap_or("")
+                        .trim_start_matches(['\\', '/']);
+                    it.subtitle = rel.to_string();
                 }
             }
         }
@@ -607,7 +670,8 @@ impl Engine {
             out.push(Section { title, items });
         }
         if !q.is_empty() || !more.is_empty() {
-            self.push_everything_more(&mut out, &format!("{q} {more}").trim().to_string(), files, scope);
+            let query = format!("{q} {more}");
+            self.push_everything_more(&mut out, query.trim(), files, scope);
         }
         out
     }
@@ -689,10 +753,10 @@ impl Engine {
                 }
             }
         }
-        if let Some(url) = as_url(q, &self.cfg.link_domains) {
+        let mut link = as_url(q, &self.cfg.link_domains).map(|url| {
             let item = Item::new(Kind::Url, format!("Open {url}"), "Link", Icon::Glyph(glyph::LINK), Target::Url { url });
-            out.push(Section { title: "Link".into(), items: vec![item] });
-        }
+            Section { title: "Link".into(), items: vec![item] }
+        });
 
         let raw = is_everything_syntax(q);
         let (mut apps, mut wins, mut projects, mut cmds) = if raw {
@@ -707,8 +771,11 @@ impl Engine {
                 if it.kind == Kind::Folder { folders.push(it) } else { files_v.push(it) }
             }
         }
-        // Projects already list repo roots; don't repeat them as folders.
-        folders.retain(|f| !self.projects.iter().any(|p| f.target.path().is_some_and(|fp| fp.eq_ignore_ascii_case(&p.path))));
+        // Projects already list repo roots; don't repeat them as folders. (A path or
+        // wildcard search lists no projects, so there the folder row is the only one.)
+        if !raw {
+            folders.retain(|f| !self.projects.iter().any(|p| f.target.path().is_some_and(|fp| fp.eq_ignore_ascii_case(&p.path))));
+        }
 
         // With a clear match somewhere, near-misses are just noise.
         let strong = [&apps, &wins, &projects, &cmds].iter().any(|v| v.iter().any(|i| i.raw >= 80.0));
@@ -727,12 +794,19 @@ impl Engine {
             .enumerate()
             .filter_map(|(gi, v)| v.first().map(|it| (gi, it.score)))
             .max_by(|a, b| a.1.total_cmp(&b.1));
-        if let Some((gi, score)) = best {
-            if score >= 70.0 && !raw {
-                let group = [&mut apps, &mut wins, &mut projects, &mut cmds, &mut folders, &mut files_v];
-                let top = group.into_iter().nth(gi).unwrap().remove(0);
-                out.push(Section { title: "Top Hit".into(), items: vec![top] });
-            }
+        // "deploy.sh" and "socket.io" are file names as much as addresses: when something
+        // here matches that well, Enter opens it, and the link waits below.
+        let local_wins = looks_like_file_name(q, &self.cfg.link_domains) && best.is_some_and(|(_, score)| score >= 80.0);
+        if !local_wins {
+            out.extend(link.take());
+        }
+        if let Some((gi, score)) = best
+            && score >= 70.0
+            && !raw
+        {
+            let group = [&mut apps, &mut wins, &mut projects, &mut cmds, &mut folders, &mut files_v];
+            let top = group.into_iter().nth(gi).unwrap().remove(0);
+            out.push(Section { title: "Top Hit".into(), items: vec![top] });
         }
 
         let max_files = if raw { 40 } else { self.cfg.max_files };
@@ -756,6 +830,7 @@ impl Engine {
             }
         }
         self.push_everything_more(&mut out, q, files, None);
+        out.extend(link);
 
         let engine = engine_name(&self.cfg.web_search);
         let web = Item::new(
@@ -823,6 +898,49 @@ fn wild_contains(hay: &str, pat: &str) -> bool {
 }
 
 /// The search text minus Everything operators, for scoring names.
+/// The search as Everything should read it. A word ending in a colon ("re: invoice")
+/// would be taken for a function with nothing after it and match no file, and no file
+/// name holds a colon anyway, so those colons go. Drives ("C:") keep theirs.
+fn for_everything(q: &str) -> String {
+    q.split_whitespace()
+        .map(|t| if t.len() > 2 && !t.contains('"') { t.trim_end_matches(':') } else { t })
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+
+/// The straight apostrophe and the curly one Word and macOS put in file names.
+const APOSTROPHES: [char; 2] = ['\'', '\u{2019}'];
+
+/// The search with an apostrophe allowed where one is often left out when typing:
+/// "whats" also finds "What's", "dont" finds "Don't". None when no word could take one.
+/// Measured against the plain words on a 6.8M-entry index: the same within noise for
+/// one word, up to ~100 ms more for several.
+fn with_apostrophes(q: &str) -> Option<String> {
+    let mut changed = false;
+    let words: Vec<String> = q
+        .split_whitespace()
+        .map(|w| {
+            let plain = w.len() >= 3 && w.chars().all(char::is_alphabetic);
+            let cut = match w.to_lowercase() {
+                _ if !plain => None,
+                l if l.ends_with("nt") => Some(w.len() - 1),
+                l if l.ends_with('s') => Some(w.len() - 1),
+                l if l.ends_with("ll") || l.ends_with("re") || l.ends_with("ve") => Some(w.len() - 2),
+                _ => None,
+            };
+            match cut {
+                Some(i) if w.is_char_boundary(i) => {
+                    changed = true;
+                    let (a, b) = w.split_at(i);
+                    format!("<{w}|{a}'{b}|{a}\u{2019}{b}>")
+                }
+                _ => w.to_string(),
+            }
+        })
+        .collect();
+    changed.then(|| words.join(" "))
+}
+
 fn strip_syntax(q: &str) -> String {
     q.split_whitespace()
         .filter(|t| !t.starts_with('!') && !t.contains(':'))
@@ -892,6 +1010,41 @@ mod tests {
 
     fn engine() -> Engine {
         Engine::new(Config::default(), History::default())
+    }
+
+    #[test]
+    fn names_that_could_be_files_or_addresses() {
+        let none: [String; 0] = [];
+        for q in ["deploy.sh", "install.sh", "socket.io", "notes.me"] {
+            assert!(as_url(q, &none).is_some() && looks_like_file_name(q, &none), "{q}");
+        }
+        for q in ["github.com", "deploy.sh/docs", "https://deploy.sh", "localhost:3000"] {
+            assert!(!looks_like_file_name(q, &none), "{q}");
+        }
+        assert!(!looks_like_file_name("nas.lan", &["lan".to_string()]));
+    }
+
+    #[test]
+    fn everything_gets_words_without_stray_colons() {
+        assert_eq!(for_everything("  re: invoice "), "re invoice");
+        assert_eq!(for_everything("C: ext:pdf \"a b:\""), "C: ext:pdf \"a b:\"");
+    }
+
+    #[test]
+    fn a_missing_apostrophe_is_allowed() {
+        assert_eq!(with_apostrophes("whats new").as_deref(), Some("<whats|what's|what\u{2019}s> new"));
+        assert_eq!(with_apostrophes("dont").as_deref(), Some("<dont|don't|don\u{2019}t>"));
+        assert_eq!(with_apostrophes("youre").as_deref(), Some("<youre|you're|you\u{2019}re>"));
+        assert_eq!(with_apostrophes("claude ppt ext:pdf as"), None);
+        let e = engine();
+        let s = e.searches("whats new with claude ppt", None, None);
+        assert!(s[0].text.starts_with("<whats|what's|"), "{}", s[0].text);
+    }
+
+    #[test]
+    fn a_word_ending_in_a_colon_is_plain_text() {
+        assert!(!is_everything_syntax("re: invoice"));
+        assert!(is_everything_syntax("ext:pdf invoice"));
     }
 
     #[test]
@@ -979,11 +1132,20 @@ mod tests {
         assert!(!is_everything_syntax("visual studio"));
         assert!(!is_everything_syntax("localhost:3000") || as_url("localhost:3000", &[]).is_some());
         assert_eq!(as_url("github.com/drhalto", &[]).as_deref(), Some("https://github.com/drhalto"));
+        assert_eq!(as_url("GitHub.COM/drhalto", &[]).as_deref(), Some("https://GitHub.COM/drhalto"));
+        assert_eq!(as_url("HTTPS://example.com/a", &[]).as_deref(), Some("HTTPS://example.com/a"));
+        assert_eq!(as_url("https://", &[]), None);
         assert_eq!(as_url("localhost:3000", &[]).as_deref(), Some("http://localhost:3000"));
+        assert_eq!(as_url("LOCALHOST:3000?a=1", &[]).as_deref(), Some("http://LOCALHOST:3000?a=1"));
+        assert_eq!(as_url("example.com:8080/api", &[]).as_deref(), Some("https://example.com:8080/api"));
         assert_eq!(as_url("readme.md", &[]), None);
         assert_eq!(as_url("package.json", &[]), None);
         assert_eq!(as_url("nas.home", &[]), None);
         assert_eq!(as_url("nas.home/admin", &["home".into()]).as_deref(), Some("http://nas.home/admin"));
         assert_eq!(web_search_url("https://g.co/?q={}", "a b&c"), "https://g.co/?q=a+b%26c");
+        let e = engine();
+        assert!(e.searches("https://github.com", None, None).is_empty());
+        assert!(e.searches("localhost:3000", None, None).is_empty());
+        assert!(!e.searches("deploy.sh", None, None).is_empty());
     }
 }

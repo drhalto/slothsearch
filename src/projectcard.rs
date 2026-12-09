@@ -37,7 +37,7 @@ pub enum Job {
     /// repo shouldn't show that repo's changes).
     Card { folder: String, git: bool, notes: String },
     /// Bring the note index up to date. `notes` is the folder from settings ("" for none).
-    Index { notes: String },
+    Index { notes: String, force: bool },
 }
 
 /// Which folders have a project note. Shared with the launcher, which gives plain folders
@@ -54,10 +54,11 @@ impl Notes {
         self.0.lock().ok()?.find(folder).map(Path::to_path_buf)
     }
 
-    /// Rescans when settings point somewhere else, or after a minute (notes come and go).
-    /// The scan runs outside the lock, so `has` never waits on the disk.
-    fn refresh(&self, dir: &str) {
-        let fresh = self.0.lock().is_ok_and(|i| i.dir == dir && i.at.is_some_and(|t| t.elapsed() < Duration::from_secs(60)));
+    /// Rescans when settings point somewhere else, when forced, or after a minute (notes
+    /// come and go). The scan runs outside the lock, so `has` never waits on the disk.
+    fn refresh(&self, dir: &str, force: bool) {
+        let fresh = !force
+            && self.0.lock().is_ok_and(|i| i.dir == dir && i.at.is_some_and(|t| t.elapsed() < Duration::from_secs(60)));
         if fresh {
             return;
         }
@@ -85,11 +86,11 @@ pub fn spawn(done: impl Fn(Card) + Send + 'static) -> (Sender<Job>, Notes) {
                 for job in std::iter::once(first).chain(rx.try_iter()) {
                     match job {
                         Job::Card { folder, git, notes } => card = Some((folder, git, notes)),
-                        Job::Index { notes } => index.refresh(&notes),
+                        Job::Index { notes, force } => index.refresh(&notes, force),
                     }
                 }
                 if let Some((folder, git, dir)) = card {
-                    index.refresh(&dir);
+                    index.refresh(&dir, false);
                     done(build(&folder, git, index.find(&folder).as_deref(), &dir));
                 }
             }
@@ -173,11 +174,22 @@ fn read_start(path: &Path, max: u64) -> Option<String> {
 }
 
 fn norm(p: &str) -> String {
-    p.trim().replace('/', "\\").trim_end_matches('\\').to_lowercase()
+    let p = p.trim();
+    let expanded = if let Some(rest) = p.strip_prefix("~/").or_else(|| p.strip_prefix("~\\")) {
+        format!("{}\\{rest}", crate::util::home())
+    } else if p == "~" {
+        crate::util::home()
+    } else if p.contains("%USERPROFILE%") {
+        p.replace("%USERPROFILE%", &crate::util::home())
+    } else {
+        p.to_string()
+    };
+    expanded.replace('/', "\\").trim_end_matches('\\').to_lowercase()
 }
 
 /// A `key: value` from a note's front matter.
 fn front_matter(text: &str, key: &str) -> Option<String> {
+    let text = text.strip_prefix('\u{FEFF}').unwrap_or(text);
     let mut lines = text.lines();
     if lines.next()?.trim_end() != "---" {
         return None;
@@ -192,11 +204,17 @@ fn front_matter(text: &str, key: &str) -> Option<String> {
 
 /// The text after the front matter (Obsidian's, or any YAML block at the top).
 pub fn without_front_matter(text: &str) -> &str {
+    let text = text.strip_prefix('\u{FEFF}').unwrap_or(text);
     let Some(rest) = text.strip_prefix("---\n").or_else(|| text.strip_prefix("---\r\n")) else { return text };
-    match rest.split_once("\n---") {
-        Some((_, after)) => after.trim_start_matches(['-', '\r', '\n']),
-        None => text,
+    let mut offset = 0;
+    for line in rest.split_inclusive('\n') {
+        let trimmed = line.trim_end_matches(['\r', '\n']);
+        offset += line.len();
+        if trimmed == "---" {
+            return rest[offset..].trim_start_matches(['\r', '\n']);
+        }
     }
+    text
 }
 
 // ---------------------------------------------------------------------------------------
@@ -383,8 +401,11 @@ fn git_line(s: &Status, last: Option<&(u64, String)>) -> String {
 
 /// Runs git in `repo` and returns what it printed, or None if it failed or took more
 /// than a few seconds. It doesn't take the index lock, so it can't trip up your own git.
+/// The repo's own config can name a program for git to run (`core.fsmonitor`); that's
+/// switched off, since just selecting a repo shouldn't run anything it carries.
 fn git(repo: &str, args: &[&str]) -> Option<String> {
     let mut child = Command::new("git")
+        .args(["-c", "core.fsmonitor=false"])
         .arg("-C")
         .arg(repo)
         .args(args)
@@ -431,6 +452,11 @@ mod tests {
         assert_eq!(front_matter("# No front matter\npath: x", "path"), None);
         assert!(without_front_matter(NOTE).starts_with("# Roost"));
         assert_eq!(without_front_matter("plain"), "plain");
+        // BOM and a bullet list immediately after front matter.
+        let bom_list = "\u{FEFF}---\npath: ~/Tools/Roost\n---\n- First bullet\n";
+        assert_eq!(front_matter(bom_list, "path").as_deref(), Some("~/Tools/Roost"));
+        assert_eq!(without_front_matter(bom_list), "- First bullet\n");
+        assert_eq!(norm("~/Tools/Roost/"), format!("{}\\tools\\roost", crate::util::home().to_lowercase()));
     }
 
     #[test]
@@ -480,7 +506,7 @@ mod tests {
 
         let notes_dir = root.join("vault").to_string_lossy().into_owned();
         let index = Notes::default();
-        index.refresh(&notes_dir);
+        index.refresh(&notes_dir, false);
         assert!(index.has(&repo_s) && !index.has(&root.to_string_lossy()));
         let found = index.find(&repo_s);
         assert_eq!(found.as_deref(), Some(vault.join("Roost.md").as_path()));

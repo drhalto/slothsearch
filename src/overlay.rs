@@ -21,6 +21,9 @@ pub struct Dib {
 
 impl Dib {
     pub fn new(w: i32, h: i32) -> Option<Dib> {
+        if w <= 0 || h <= 0 {
+            return None;
+        }
         unsafe {
             let info = BITMAPINFO {
                 bmiHeader: BITMAPINFOHEADER {
@@ -36,7 +39,15 @@ impl Dib {
             };
             let mut bits = std::ptr::null_mut();
             let bmp = CreateDIBSection(None, &info, DIB_RGB_COLORS, &mut bits, None, 0).ok()?;
+            if bits.is_null() {
+                let _ = DeleteObject(bmp.into());
+                return None;
+            }
             let dc = CreateCompatibleDC(None);
+            if dc.is_invalid() {
+                let _ = DeleteObject(bmp.into());
+                return None;
+            }
             let old = SelectObject(dc, bmp.into());
             Some(Dib { dc, bmp, old, bits: bits as *mut u8, w, h })
         }

@@ -4,7 +4,7 @@ use std::os::windows::process::CommandExt;
 use std::path::PathBuf;
 use std::process::Command;
 
-use windows::Win32::Foundation::{HANDLE, LPARAM, WPARAM};
+use windows::Win32::Foundation::{GlobalFree, HANDLE, LPARAM, WPARAM};
 use windows::Win32::System::DataExchange::{CloseClipboard, EmptyClipboard, OpenClipboard, RegisterClipboardFormatW, SetClipboardData};
 use windows::Win32::System::Memory::{GMEM_MOVEABLE, GlobalAlloc, GlobalLock, GlobalUnlock};
 use windows::Win32::System::Ole::CF_UNICODETEXT;
@@ -16,7 +16,7 @@ use windows::core::{PCWSTR, w};
 
 use crate::commands::{self, AppCmd, Run};
 use crate::explorer::{self, Scope};
-use crate::model::{Item, Kind, Target, glyph};
+use crate::model::{Item, Target, glyph};
 use crate::util::{extension, home, parent, wide};
 use crate::wins;
 
@@ -101,7 +101,7 @@ pub fn actions(item: &Item, scope: Option<&Scope>) -> Vec<Action> {
             v.push(a(Act::Editor, "Open in VS Code", "Enter", glyph::CODE));
             v.push(a(Act::Terminal, "Open in Terminal", "Ctrl+T", glyph::TERMINAL));
             v.push(a(Act::Claude, "Start Claude Code here", "Ctrl+L", glyph::SPARKLE));
-            v.push(a(Act::Open, "Open folder", "Ctrl+Enter", glyph::FOLDER));
+            v.push(a(Act::Reveal, "Open folder", "Ctrl+Enter", glyph::FOLDER));
             if crate::projects::web_url(path).is_some() {
                 v.push(a(Act::GitHub, "Open remote in browser", "Ctrl+G", glyph::GLOBE));
             }
@@ -132,10 +132,19 @@ pub fn actions(item: &Item, scope: Option<&Scope>) -> Vec<Action> {
         Target::Web { .. } => v.push(a(Act::Open, "Search", "Enter", glyph::GLOBE)),
         Target::Complete { .. } => v.push(a(Act::Open, "Use this filter", "Enter", glyph::FILTER)),
     }
-    if item.key().is_some() && item.kind != Kind::Command {
+    if item.key().is_some() {
         v.push(a(Act::Forget, "Remove from recents", "Ctrl+Shift+Delete", glyph::CLOSE));
     }
     v
+}
+
+/// What Enter does to a row, for the footer. The same as the first of `actions`, without
+/// reading the repo's config to build the rest of the list on every repaint.
+pub fn primary_label(item: &Item, scope: Option<&Scope>) -> String {
+    match &item.target {
+        Target::Project { .. } => "Open in VS Code".into(),
+        _ => actions(item, scope).into_iter().next().map(|a| a.label).unwrap_or_default(),
+    }
 }
 
 /// What the launcher does after an action.
@@ -176,11 +185,11 @@ pub fn run(act: Act, item: &Item, env: &Env) -> Outcome {
             None => Outcome::Error("Can't elevate this".into()),
         },
         Act::CopyPath => {
-            let text = match t {
-                Target::Url { url } => url.clone(),
-                _ => t.path().unwrap_or_default().to_string(),
+            let (text, what) = match t {
+                Target::Url { url } => (url.clone(), "Copied link"),
+                _ => (t.path().unwrap_or_default().to_string(), "Copied path"),
             };
-            if copy_text(&text) { Outcome::Toast("Copied path".into()) } else { Outcome::Error("Clipboard is busy".into()) }
+            if copy_text(&text) { Outcome::Toast(what.into()) } else { Outcome::Error("Clipboard is busy".into()) }
         }
         Act::CopyFile => match t.path() {
             Some(p) if copy_files(&[p]) => Outcome::Toast("Copied — paste it anywhere".into()),
@@ -244,13 +253,12 @@ fn open(item: &Item, env: &Env) -> Outcome {
     match &item.target {
         Target::App { id, .. } => done(shell(None, &format!("shell:AppsFolder\\{id}"), None)),
         Target::Path { path, folder } => {
-            if *folder {
-                if let Some(s) = env.scope {
-                    if explorer::navigate(s, path) {
-                        wins::activate(s.frame);
-                        return Outcome::Hide;
-                    }
-                }
+            if *folder
+                && let Some(s) = env.scope
+                && explorer::navigate(s, path)
+            {
+                wins::activate(s.frame);
+                return Outcome::Hide;
             }
             done(shell(None, path, None))
         }
@@ -300,8 +308,14 @@ pub fn run_command(r: Run) -> Outcome {
         Run::ShutDown => done(hidden("shutdown.exe", &["/s", "/t", "0"])),
         Run::SignOut => done(hidden("shutdown.exe", &["/l"])),
         Run::EmptyRecycleBin => {
-            // Windows asks for confirmation itself.
-            let _ = unsafe { SHEmptyRecycleBinW(None, PCWSTR::null(), 0) };
+            // Hide first so Windows' confirmation dialog never appears behind the always-on-top launcher.
+            std::thread::spawn(|| {
+                std::thread::sleep(std::time::Duration::from_millis(150));
+                unsafe {
+                    let _ = windows::Win32::System::Com::CoInitializeEx(None, windows::Win32::System::Com::COINIT_APARTMENTTHREADED);
+                    let _ = SHEmptyRecycleBinW(None, PCWSTR::null(), 0);
+                }
+            });
             Outcome::Hide
         }
         Run::ToggleDarkMode => {
@@ -377,7 +391,7 @@ fn hidden(exe: &str, args: &[&str]) -> bool {
     Command::new(exe).args(args).creation_flags(CREATE_NO_WINDOW).spawn().is_ok()
 }
 
-fn editor(path: &str) -> bool {
+pub fn editor(path: &str) -> bool {
     let installs = [
         std::env::var_os("LOCALAPPDATA").map(|p| PathBuf::from(p).join("Programs").join("Microsoft VS Code")),
         std::env::var_os("ProgramFiles").map(|p| PathBuf::from(p).join("Microsoft VS Code")),
@@ -412,14 +426,25 @@ fn code_executable(installs: impl IntoIterator<Item = PathBuf>, search_path: Opt
     None
 }
 
-/// Windows Terminal in `dir`, optionally running a command in PowerShell.
+/// Windows Terminal in `dir`, optionally running a command in PowerShell. The folder is
+/// handed over as the working directory, never on the command line: Windows Terminal
+/// splits its arguments at every `;`, even a quoted one, and runs what follows.
 fn terminal(dir: &str, run: Option<&str>) -> bool {
     let mut c = Command::new("wt.exe");
-    c.arg("-d").arg(dir);
+    c.current_dir(dir).args(["-d", "."]);
     if let Some(cmd) = run {
         c.args(["pwsh", "-NoExit", "-Command", cmd]);
     }
-    c.spawn().is_ok() || shell(None, "cmd.exe", Some(&format!("/k cd /d \"{dir}\"")))
+    if c.spawn().is_ok() {
+        return true;
+    }
+    // No Windows Terminal: a plain console in that folder.
+    let mut c = Command::new("cmd.exe");
+    c.current_dir(dir).creation_flags(0x10).arg("/k"); // CREATE_NEW_CONSOLE
+    if let Some(cmd) = run {
+        c.arg(cmd);
+    }
+    c.spawn().is_ok()
 }
 
 fn with_clipboard(f: impl FnOnce() -> bool) -> bool {
@@ -443,11 +468,17 @@ fn set_clipboard_bytes(format: u32, bytes: &[u8]) -> bool {
         let Ok(h) = GlobalAlloc(GMEM_MOVEABLE, bytes.len()) else { return false };
         let p = GlobalLock(h);
         if p.is_null() {
+            let _ = GlobalFree(Some(h));
             return false;
         }
         std::ptr::copy_nonoverlapping(bytes.as_ptr(), p as *mut u8, bytes.len());
         let _ = GlobalUnlock(h);
-        SetClipboardData(format, Some(HANDLE(h.0))).is_ok()
+        if SetClipboardData(format, Some(HANDLE(h.0))).is_ok() {
+            true
+        } else {
+            let _ = GlobalFree(Some(h));
+            false
+        }
     }
 }
 
@@ -462,7 +493,9 @@ pub fn copy_image(dib: &[u8], png: &[u8]) -> bool {
     let png_format = unsafe { RegisterClipboardFormatW(w!("PNG")) };
     with_clipboard(|| {
         let ok = set_clipboard_bytes(windows::Win32::System::Ole::CF_DIB.0 as u32, dib);
-        set_clipboard_bytes(png_format, png);
+        if png_format != 0 {
+            set_clipboard_bytes(png_format, png);
+        }
         ok
     })
 }
@@ -484,7 +517,9 @@ pub fn copy_files(paths: &[&str]) -> bool {
     let effect_format = unsafe { RegisterClipboardFormatW(w!("Preferred DropEffect")) };
     with_clipboard(|| {
         let ok = set_clipboard_bytes(CF_HDROP, &bytes);
-        set_clipboard_bytes(effect_format, &1u32.to_le_bytes()); // DROPEFFECT_COPY
+        if effect_format != 0 {
+            set_clipboard_bytes(effect_format, &1u32.to_le_bytes()); // DROPEFFECT_COPY
+        }
         ok
     })
 }
@@ -496,12 +531,11 @@ pub fn copy_files(paths: &[&str]) -> bool {
 pub fn drag_files(hwnd: isize, paths: &[String]) -> bool {
     use windows::Win32::Foundation::POINT;
     use windows::Win32::System::Com::{IBindCtx, IDataObject};
-    use windows::Win32::System::Ole::{DROPEFFECT_COPY, DROPEFFECT_LINK, DROPEFFECT_NONE, IDropSource, OleInitialize};
+    use windows::Win32::System::Ole::{DROPEFFECT_COPY, DROPEFFECT_LINK, DROPEFFECT_NONE, IDropSource, OleInitialize, OleUninitialize};
     use windows::Win32::UI::Shell::Common::ITEMIDLIST;
     use windows::Win32::UI::WindowsAndMessaging::{GA_ROOT, GetAncestor, GetCursorPos, WindowFromPoint};
     unsafe {
-        // winit has normally done this already; a second call is harmless.
-        let _ = OleInitialize(None);
+        let ole_init = OleInitialize(None).is_ok();
         let pidls: Vec<*mut ITEMIDLIST> = paths
             .iter()
             .map(|p| {
@@ -511,6 +545,9 @@ pub fn drag_files(hwnd: isize, paths: &[String]) -> bool {
             .filter(|p| !p.is_null())
             .collect();
         if pidls.is_empty() {
+            if ole_init {
+                OleUninitialize();
+            }
             return false;
         }
         let list: Vec<*const ITEMIDLIST> = pidls.iter().map(|p| *p as *const ITEMIDLIST).collect();
@@ -519,6 +556,9 @@ pub fn drag_files(hwnd: isize, paths: &[String]) -> bool {
             .and_then(|data| SHDoDragDrop(Some(wins::hwnd(hwnd)), &data, None::<&IDropSource>, DROPEFFECT_COPY | DROPEFFECT_LINK));
         for p in pidls {
             ILFree(Some(p));
+        }
+        if ole_init {
+            OleUninitialize();
         }
         // Let go over the launcher itself: that's a cancel, not a drop.
         let mut pt = POINT::default();
@@ -660,6 +700,10 @@ pub fn restart_everything() -> bool {
     let _ = hidden("taskkill.exe", &["/im", crate::util::file_name(&exe), "/f", "/fi", "SESSION ne 0"]);
     std::thread::sleep(std::time::Duration::from_millis(600));
     Command::new(&exe).arg("-startup").spawn().is_ok()
+}
+
+pub fn everything_installed() -> bool {
+    std::path::Path::new(&everything_exe()).exists()
 }
 
 /// Everything's own program: the running copy's, else wherever its installer puts it.

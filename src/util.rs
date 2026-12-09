@@ -117,8 +117,26 @@ pub fn human_age(unix: u64) -> String {
     }
 }
 
-/// "Mar 4, 2025" in UTC; good enough for an age label.
+const MONTHS: [&str; 12] = ["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"];
+
+/// "Mar 4, 2025" by this PC's clock, with the daylight-saving rule that applied that day.
 pub fn civil_date(unix: u64) -> String {
+    use windows::Win32::Foundation::{FILETIME, SYSTEMTIME};
+    use windows::Win32::System::Time::{FileTimeToSystemTime, SystemTimeToTzSpecificLocalTime};
+    let Some(ticks) = unix.checked_add(11_644_473_600).and_then(|s| s.checked_mul(10_000_000)) else {
+        return utc_date(unix);
+    };
+    let ft = FILETIME { dwLowDateTime: ticks as u32, dwHighDateTime: (ticks >> 32) as u32 };
+    let (mut utc, mut local) = (SYSTEMTIME::default(), SYSTEMTIME::default());
+    let ok = unsafe { FileTimeToSystemTime(&ft, &mut utc).is_ok() && SystemTimeToTzSpecificLocalTime(None, &utc, &mut local).is_ok() };
+    match MONTHS.get((local.wMonth as usize).wrapping_sub(1)) {
+        Some(month) if ok => format!("{month} {}, {}", local.wDay, local.wYear),
+        _ => utc_date(unix),
+    }
+}
+
+/// The same in UTC, for when Windows can't say.
+fn utc_date(unix: u64) -> String {
     let days = (unix / 86_400) as i64;
     // Howard Hinnant's days-to-civil.
     let z = days + 719_468;
@@ -131,7 +149,6 @@ pub fn civil_date(unix: u64) -> String {
     let d = doy - (153 * mp + 2) / 5 + 1;
     let m = if mp < 10 { mp + 3 } else { mp - 9 };
     let y = if m <= 2 { y + 1 } else { y };
-    const MONTHS: [&str; 12] = ["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"];
     format!("{} {d}, {y}", MONTHS[(m - 1) as usize])
 }
 
@@ -141,7 +158,7 @@ pub fn is_local_drive(path: &str) -> bool {
     use windows::Win32::Storage::FileSystem::GetDriveTypeW;
     const DRIVE_REMOTE: u32 = 4;
     let b = path.as_bytes();
-    if b.len() < 2 || b[1] != b':' {
+    if b.len() < 2 || !b[0].is_ascii_alphabetic() || b[1] != b':' {
         return false; // UNC paths and the like
     }
     let root = wide(&format!("{}:\\", &path[..1]));
@@ -155,9 +172,42 @@ pub fn data_dir() -> std::path::PathBuf {
     dir
 }
 
+/// Reads a JSON data file, or the default when there isn't one yet. A file that's there
+/// but can't be read as JSON is set aside as `<name>.bad` first, because the next save
+/// would otherwise replace it with a nearly empty one.
+pub fn load_json<T: serde::de::DeserializeOwned + Default>(path: &std::path::Path) -> T {
+    let Ok(bytes) = std::fs::read(path) else { return T::default() };
+    match serde_json::from_slice(&bytes) {
+        Ok(v) => v,
+        Err(_) => {
+            let mut bad = path.as_os_str().to_owned();
+            bad.push(".bad");
+            let _ = std::fs::copy(path, bad);
+            T::default()
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn unreadable_data_files_are_set_aside() {
+        let dir = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("target").join(format!("load-json-test-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let file = dir.join("data.json");
+        assert_eq!(load_json::<Vec<u32>>(&file), Vec::<u32>::new());
+        assert!(!dir.join("data.json.bad").exists());
+        std::fs::write(&file, "[1, 2").unwrap();
+        assert_eq!(load_json::<Vec<u32>>(&file), Vec::<u32>::new());
+        let kept = std::fs::read_to_string(dir.join("data.json.bad")).unwrap();
+        std::fs::write(&file, "[1, 2]").unwrap();
+        let good = load_json::<Vec<u32>>(&file);
+        std::fs::remove_dir_all(&dir).unwrap();
+        assert_eq!(kept, "[1, 2");
+        assert_eq!(good, vec![1, 2]);
+    }
 
     #[test]
     fn known_folders() {
@@ -180,7 +230,13 @@ mod tests {
     fn sizes_and_dates() {
         assert_eq!(human_size(512), "512 bytes");
         assert_eq!(human_size(1536), "1.5 KB");
-        assert_eq!(civil_date(1_700_000_000), "Nov 14, 2023");
+        assert_eq!(utc_date(1_700_000_000), "Nov 14, 2023");
+        // Noon UTC is the same day in every time zone from UTC-11 to UTC+11.
+        assert_eq!(civil_date(1_700_000_000 - 36_800), "Nov 14, 2023");
+        // Bogus far-future timestamp doesn't overflow.
+        let _ = civil_date(u64::MAX);
+        assert!(!is_local_drive("::bad"));
+        assert!(!is_local_drive(r"\\server\share\file.txt"));
     }
 
     #[test]

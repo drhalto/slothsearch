@@ -5,6 +5,7 @@
 
 use std::cell::RefCell;
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
 use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
@@ -58,6 +59,24 @@ thread_local! {
     static BAR: RefCell<Option<Bar>> = const { RefCell::new(None) };
 }
 
+/// A recording is being written, and something outside it (quitting) wants it finished.
+static ACTIVE: AtomicBool = AtomicBool::new(false);
+static QUIT: AtomicBool = AtomicBool::new(false);
+
+pub fn active() -> bool {
+    ACTIVE.load(Ordering::SeqCst)
+}
+
+/// Stops a recording in progress and waits for its file to be closed, so quitting
+/// doesn't leave an MP4 that won't play. Returns at once when nothing is recording.
+pub fn finish() {
+    let deadline = Instant::now() + Duration::from_secs(8);
+    while active() && Instant::now() < deadline {
+        QUIT.store(true, Ordering::SeqCst);
+        std::thread::sleep(Duration::from_millis(20));
+    }
+}
+
 /// Records `area` (screen coordinates, physical pixels) until Stop is clicked. Returns
 /// the MP4's path. Call from a per-monitor DPI aware thread.
 pub fn record(area: RECT) -> Result<PathBuf, String> {
@@ -84,6 +103,8 @@ fn run(area: RECT, w: i32, h: i32, path: &std::path::Path) -> Result<(), String>
     let err = |e: windows::core::Error| format!("Recording failed: {}", e.message());
     let (writer, stream) = unsafe { writer(path, w as u32, h as u32) }.map_err(err)?;
     let frame = Dib::new(w, h).ok_or("Not enough memory to record")?;
+    QUIT.store(false, Ordering::SeqCst);
+    ACTIVE.store(true, Ordering::SeqCst);
 
     let (s, mon) = overlay::scale_at(POINT { x: area.left, y: area.top }, POINT::default());
     BAR.with(|b| *b.borrow_mut() = Some(Bar { started: Instant::now(), stop: false, hot: false, s }));
@@ -103,16 +124,16 @@ fn run(area: RECT, w: i32, h: i32, path: &std::path::Path) -> Result<(), String>
                 DispatchMessageW(&msg);
             }
         }
-        if BAR.with(|b| b.borrow().as_ref().is_none_or(|b| b.stop)) {
+        if QUIT.load(Ordering::SeqCst) || BAR.with(|b| b.borrow().as_ref().is_none_or(|b| b.stop)) {
             break;
         }
         let elapsed = t0.elapsed();
-        if let Some(bar) = bar {
-            if elapsed.as_secs() != shown_secs {
-                shown_secs = elapsed.as_secs();
-                unsafe {
-                    let _ = InvalidateRect(Some(bar), None, false);
-                }
+        if let Some(bar) = bar
+            && elapsed.as_secs() != shown_secs
+        {
+            shown_secs = elapsed.as_secs();
+            unsafe {
+                let _ = InvalidateRect(Some(bar), None, false);
             }
         }
         if let Some(time) = clock.sample_time(elapsed) {
@@ -138,6 +159,7 @@ fn run(area: RECT, w: i32, h: i32, path: &std::path::Path) -> Result<(), String>
     }
     BAR.with(|b| b.borrow_mut().take());
     let finalized = unsafe { writer.Finalize() }.map_err(err);
+    ACTIVE.store(false, Ordering::SeqCst);
     outcome.and(finalized)
 }
 
@@ -267,7 +289,10 @@ unsafe fn frame_window(area: RECT) -> Option<HWND> {
         unsafe extern "system" fn plain(h: HWND, m: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
             unsafe { DefWindowProcW(h, m, wp, lp) }
         }
-        register(class, Some(plain), Some(CreateSolidBrush(colorref(RED))), IDC_ARROW);
+        // One brush for the life of the program: the class keeps it after the first recording.
+        static BRUSH: std::sync::OnceLock<isize> = std::sync::OnceLock::new();
+        let brush = HBRUSH(*BRUSH.get_or_init(|| CreateSolidBrush(colorref(RED)).0 as isize) as _);
+        register(class, Some(plain), Some(brush), IDC_ARROW);
         let t = 3;
         let (x, y, w, h) = (area.left - t, area.top - t, area.right - area.left + 2 * t, area.bottom - area.top + 2 * t);
         let hwnd = CreateWindowExW(
@@ -414,7 +439,7 @@ fn draw_bar(hwnd: HWND, dc: HDC, b: &Bar) {
         let secs = b.started.elapsed().as_secs();
         let cy = h / 2;
         let dot = RECT { left: px(14.0), top: cy - px(5.0), right: px(24.0), bottom: cy + px(5.0) };
-        fill(dot, if secs % 2 == 0 { RED } else { [150, 52, 52] }, px(5.0));
+        fill(dot, if secs.is_multiple_of(2) { RED } else { [150, 52, 52] }, px(5.0));
 
         SetBkMode(dc, TRANSPARENT);
         let font = overlay::font(px(13.0), 600);

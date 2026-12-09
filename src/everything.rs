@@ -34,6 +34,10 @@ const REQUEST_DATE_MODIFIED: u32 = 0x40;
 const ITEM_FOLDER: u32 = 0x1;
 const ITEM_DRIVE: u32 = 0x2;
 
+/// EVERYTHING_WM_IPC (WM_USER) with EVERYTHING_IPC_IS_DB_LOADED: 1 once the index is ready.
+const WM_IPC: u32 = WM_USER;
+const IPC_IS_DB_LOADED: usize = 401;
+
 pub const SORT_NAME: u32 = 1;
 pub const SORT_DATE_MODIFIED_DESC: u32 = 14;
 
@@ -217,25 +221,31 @@ impl Drop for Client {
 }
 
 fn u32_at(b: &[u8], at: usize) -> Option<u32> {
-    b.get(at..at + 4).map(|s| u32::from_le_bytes(s.try_into().unwrap()))
+    let end = at.checked_add(4)?;
+    b.get(at..end).map(|s| u32::from_le_bytes(s.try_into().unwrap()))
 }
 
 fn u64_at(b: &[u8], at: usize) -> Option<u64> {
-    b.get(at..at + 8).map(|s| u64::from_le_bytes(s.try_into().unwrap()))
+    let end = at.checked_add(8)?;
+    b.get(at..end).map(|s| u64::from_le_bytes(s.try_into().unwrap()))
 }
 
 /// Reads a `DWORD len; WCHAR text[len + 1]` field, returning the text and the next offset.
 fn string_at(b: &[u8], at: usize) -> Option<(String, usize)> {
     let len = u32_at(b, at)? as usize;
-    let start = at + 4;
-    let bytes = b.get(start..start + len * 2)?;
+    let start = at.checked_add(4)?;
+    let byte_len = len.checked_mul(2)?;
+    let end = start.checked_add(byte_len)?;
+    let next = end.checked_add(2)?;
+    let bytes = b.get(start..end)?;
     let units: Vec<u16> = bytes.chunks_exact(2).map(|c| u16::from_le_bytes([c[0], c[1]])).collect();
-    Some((from_wide(&units), start + (len + 1) * 2))
+    Some((from_wide(&units), next))
 }
 
 fn parse(b: &[u8]) -> Results {
     let total = u32_at(b, 0).unwrap_or(0);
-    let count = u32_at(b, 4).unwrap_or(0) as usize;
+    let max_items = b.len().saturating_sub(20) / 8;
+    let count = (u32_at(b, 4).unwrap_or(0) as usize).min(max_items);
     let flags = u32_at(b, 12).unwrap_or(0);
     let mut hits = Vec::with_capacity(count);
     for i in 0..count {
@@ -315,9 +325,30 @@ pub enum Job {
 
 pub enum Reply {
     Search(Response),
-    /// Seconds since the newest change Everything knows about; None if it isn't running.
-    Health(Option<u64>),
+    Health(Health),
     Projects(Vec<crate::projects::Project>),
+}
+
+/// What Everything says about itself.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum Health {
+    /// Its window isn't there (or it didn't answer): no file results.
+    NotRunning,
+    /// Running, but still building or loading its index: results are missing or partial.
+    Indexing,
+    /// Ready. Seconds since the newest change it knows about, which grows when the
+    /// index has stopped following the disk.
+    Ready(u64),
+}
+
+/// Asks Everything whether its database is loaded. None if it isn't running or is hung.
+fn db_loaded() -> Option<bool> {
+    unsafe {
+        let everything = FindWindowW(w!("EVERYTHING_TASKBAR_NOTIFICATION"), PCWSTR::null()).ok()?;
+        let mut loaded = 0;
+        let sent = SendMessageTimeoutW(everything, WM_IPC, WPARAM(IPC_IS_DB_LOADED), LPARAM(0), SMTO_ABORTIFHUNG, 1000, Some(&mut loaded));
+        (sent.0 != 0).then_some(loaded != 0)
+    }
 }
 
 /// Upkeep waits for this long without a search.
@@ -331,55 +362,89 @@ pub fn spawn(done: impl Fn(Reply) + Send + 'static) -> Sender<Job> {
         .spawn(move || {
             let Some(mut client) = Client::new() else { return };
             let mut upkeep: Vec<Job> = Vec::new();
+            let mut queued_search: Option<Request> = None;
             loop {
-                let job = if upkeep.is_empty() {
-                    match rx.recv() {
-                        Ok(j) => j,
-                        Err(_) => return,
-                    }
+                let mut req = if let Some(r) = queued_search.take() {
+                    r
                 } else {
-                    match rx.recv_timeout(QUIET) {
-                        Ok(j) => j,
-                        Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {
-                            let j = upkeep.remove(0);
-                            done(run_upkeep(&mut client, j));
+                    let job = if upkeep.is_empty() {
+                        match rx.recv() {
+                            Ok(j) => j,
+                            Err(_) => return,
+                        }
+                    } else {
+                        match rx.recv_timeout(QUIET) {
+                            Ok(j) => j,
+                            Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {
+                                let j = upkeep.remove(0);
+                                done(run_upkeep(&mut client, j));
+                                continue;
+                            }
+                            Err(_) => return,
+                        }
+                    };
+                    match job {
+                        Job::Search(r) => r,
+                        other => {
+                            defer(&mut upkeep, other);
                             continue;
                         }
-                        Err(_) => return,
-                    }
-                };
-                let mut req = match job {
-                    Job::Search(r) => r,
-                    other => {
-                        defer(&mut upkeep, other);
-                        continue;
                     }
                 };
                 // Typing sends a burst; skip straight to the newest.
-                while let Ok(j) = rx.try_recv() {
-                    match j {
-                        Job::Search(newer) => req = newer,
-                        other => defer(&mut upkeep, other),
+                drain_latest(&rx, &mut req, &mut upkeep);
+                let start = Instant::now();
+                let mut results = Vec::with_capacity(req.searches.len());
+                let mut superseded = false;
+                for s in &req.searches {
+                    if let Some(newer) = peek_newer_search(&rx, &mut upkeep) {
+                        queued_search = Some(newer);
+                        superseded = true;
+                        break;
+                    }
+                    let mut r = client.query(&s.text, s.max, s.sort, Duration::from_millis(1500));
+                    if matches!(r, Err(Error::NoReply)) {
+                        if let Some(newer) = peek_newer_search(&rx, &mut upkeep) {
+                            queued_search = Some(newer);
+                            superseded = true;
+                            break;
+                        }
+                        // Someone else's query (es.exe, Everything's window) got in the way.
+                        r = client.query(&s.text, s.max, s.sort, Duration::from_millis(1500));
+                    }
+                    let not_running = matches!(r, Err(Error::NotRunning));
+                    results.push(r);
+                    if not_running {
+                        break;
                     }
                 }
-                let start = Instant::now();
-                let results = req
-                    .searches
-                    .iter()
-                    .map(|s| {
-                        let mut r = client.query(&s.text, s.max, s.sort, Duration::from_millis(1500));
-                        if matches!(r, Err(Error::NoReply)) {
-                            // Someone else's query (es.exe, Everything's window) got in the way.
-                            r = client.query(&s.text, s.max, s.sort, Duration::from_millis(1500));
-                        }
-                        r
-                    })
-                    .collect();
-                done(Reply::Search(Response { id: req.id, results, elapsed: start.elapsed() }));
+                if !superseded {
+                    done(Reply::Search(Response { id: req.id, results, elapsed: start.elapsed() }));
+                }
             }
         })
         .expect("spawn everything thread");
     tx
+}
+
+fn drain_latest(rx: &Receiver<Job>, req: &mut Request, upkeep: &mut Vec<Job>) {
+    while let Ok(j) = rx.try_recv() {
+        match j {
+            Job::Search(newer) => *req = newer,
+            other => defer(upkeep, other),
+        }
+    }
+}
+
+fn peek_newer_search(rx: &Receiver<Job>, upkeep: &mut Vec<Job>) -> Option<Request> {
+    let mut newest = None;
+    while let Ok(j) = rx.try_recv() {
+        match j {
+            Job::Search(newer) => newest = Some(newer),
+            other => defer(upkeep, other),
+        }
+    }
+    newest
 }
 
 fn defer(upkeep: &mut Vec<Job>, job: Job) {
@@ -392,21 +457,50 @@ fn defer(upkeep: &mut Vec<Job>, job: Job) {
 fn run_upkeep(client: &mut Client, job: Job) -> Reply {
     match job {
         Job::Projects => Reply::Projects(crate::projects::scan(client)),
-        _ => {
-            let age = client.query("", 25, SORT_DATE_MODIFIED_DESC, Duration::from_secs(2)).ok().map(|r| {
-                let now = crate::util::now_secs();
-                // Skip files stamped in the future.
-                let newest = r.hits.iter().filter_map(|h| h.modified).find(|&m| m <= now + 60);
-                newest.map_or(0, |m| now.saturating_sub(m))
-            });
-            Reply::Health(age)
-        }
+        _ => Reply::Health(match db_loaded() {
+            None => Health::NotRunning,
+            Some(false) => Health::Indexing,
+            Some(true) => match client.query("", 25, SORT_DATE_MODIFIED_DESC, Duration::from_secs(2)) {
+                Ok(r) => {
+                    let now = crate::util::now_secs();
+                    // Skip files stamped in the future.
+                    let newest = r.hits.iter().filter_map(|h| h.modified).find(|&m| m <= now + 60);
+                    Health::Ready(newest.map_or(0, |m| now.saturating_sub(m)))
+                }
+                Err(_) => Health::NotRunning,
+            },
+        }),
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn malformed_ipc_buffers_do_not_panic() {
+        assert_eq!(parse(&[]).hits.len(), 0);
+        // Huge claimed item count in a tiny buffer.
+        let mut bogus = vec![0u8; 28];
+        bogus[4..8].copy_from_slice(&u32::MAX.to_le_bytes());
+        bogus[12..16].copy_from_slice(&REQUEST_NAME.to_le_bytes());
+        bogus[24..28].copy_from_slice(&28u32.to_le_bytes());
+        assert_eq!(parse(&bogus).hits.len(), 0);
+        // Huge claimed string length that would overflow `len * 2`.
+        let mut bad_str = vec![0u8; 32];
+        bad_str[4..8].copy_from_slice(&1u32.to_le_bytes());
+        bad_str[12..16].copy_from_slice(&REQUEST_NAME.to_le_bytes());
+        bad_str[24..28].copy_from_slice(&28u32.to_le_bytes());
+        bad_str[28..32].copy_from_slice(&u32::MAX.to_le_bytes());
+        assert_eq!(parse(&bad_str).hits.len(), 0);
+    }
+
+    /// Against the real Everything when it's running (as the other live tests assume).
+    #[test]
+    fn a_running_everything_reports_its_index_loaded() {
+        let running = unsafe { FindWindowW(w!("EVERYTHING_TASKBAR_NOTIFICATION"), PCWSTR::null()) }.is_ok();
+        assert_eq!(db_loaded(), running.then_some(true));
+    }
 
     #[test]
     fn ipc_send_is_bounded_and_synchronous_replies_still_work() {

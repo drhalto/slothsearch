@@ -65,6 +65,7 @@ struct State {
     explorer_scope: bool,
     taskbar_created: u32,
     hotkeys: (String, String),
+    last_mode: Mode,
 }
 
 thread_local! {
@@ -76,7 +77,7 @@ pub fn pack(h: Option<Hotkey>) -> usize {
 }
 
 fn unpack(v: usize) -> Option<Hotkey> {
-    (v != 0).then(|| Hotkey { mods: (v & 0xFFFF) as u32, vk: (v >> 16) as u32 })
+    (v != 0).then_some(Hotkey { mods: (v & 0xFFFF) as u32, vk: (v >> 16) as u32 })
 }
 
 /// Spawns the shell thread. Returns once the hidden window exists.
@@ -120,6 +121,7 @@ pub fn spawn(ui: isize, hotkey: String, switcher: String, explorer_scope: bool, 
                     explorer_scope,
                     taskbar_created,
                     hotkeys: (hotkey.clone(), switcher.clone()),
+                    last_mode: Mode::All,
                 })
             });
             register_hotkeys(hwnd, parse_hotkey(&hotkey), parse_hotkey(&switcher), &hotkey, &switcher);
@@ -175,7 +177,7 @@ fn add_tray(hwnd: HWND, hotkey: &str) {
     unsafe {
         let hinst = GetModuleHandleW(None).unwrap_or_default();
         let (cx, cy) = (GetSystemMetrics(SM_CXSMICON), GetSystemMetrics(SM_CYSMICON));
-        let icon = LoadImageW(Some(hinst.into()), PCWSTR(1 as _), IMAGE_ICON, cx, cy, LR_DEFAULTCOLOR)
+        let icon = LoadImageW(Some(hinst.into()), PCWSTR(1 as _), IMAGE_ICON, cx, cy, LR_DEFAULTCOLOR | LR_SHARED)
             .map(|h| HICON(h.0))
             .or_else(|_| LoadIconW(None, IDI_APPLICATION))
             .unwrap_or_default();
@@ -186,6 +188,16 @@ fn add_tray(hwnd: HWND, hotkey: &str) {
         let tip: Vec<u16> = format!("SlothSearch — {hotkey}").encode_utf16().take(127).collect();
         nid.szTip[..tip.len()].copy_from_slice(&tip);
         let _ = Shell_NotifyIconW(NIM_ADD, &nid);
+    }
+}
+
+fn update_tray_tip(hwnd: HWND, hotkey: &str) {
+    unsafe {
+        let mut nid = tray_data(hwnd);
+        nid.uFlags = NIF_TIP;
+        let tip: Vec<u16> = format!("SlothSearch — {hotkey}").encode_utf16().take(127).collect();
+        nid.szTip[..tip.len()].copy_from_slice(&tip);
+        let _ = Shell_NotifyIconW(NIM_MODIFY, &nid);
     }
 }
 
@@ -213,17 +225,14 @@ fn tray_menu(hwnd: HWND) {
         let cmd = TrackPopupMenu(menu, TPM_RETURNCMD | TPM_RIGHTBUTTON | TPM_BOTTOMALIGN, pt.x, pt.y, Some(0), hwnd, None);
         let _ = DestroyMenu(menu);
         match cmd.0 {
-            1 => show(Mode::All),
+            1 => show(Mode::All, false),
             2 => {
                 with_state(|s| (s.send)(Event::Tray(TrayCmd::Settings)));
             }
             3 => {
                 with_state(|s| (s.send)(Event::Tray(TrayCmd::ToggleStartup)));
             }
-            4 => {
-                remove_tray(hwnd);
-                std::process::exit(0);
-            }
+            4 => quit(),
             _ => {}
         }
     }
@@ -233,14 +242,14 @@ unsafe extern "system" fn proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> 
     match msg {
         WM_HOTKEY => {
             match wp.0 as i32 {
-                HOTKEY_MAIN => show(Mode::All),
-                HOTKEY_SWITCH => show(Mode::Windows),
+                HOTKEY_MAIN => show(Mode::All, true),
+                HOTKEY_SWITCH => show(Mode::Windows, true),
                 _ => {}
             }
             LRESULT(0)
         }
         WM_APP_SHOW => {
-            show(Mode::All);
+            show(Mode::All, false);
             LRESULT(0)
         }
         WM_APP_HOTKEYS => {
@@ -248,11 +257,12 @@ unsafe extern "system" fn proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> 
             let (a, b) = (unpack(wp.0), unpack(lp.0 as usize));
             let (sa, sb) = with_state(|s| s.hotkeys.clone()).unwrap_or_default();
             register_hotkeys(hwnd, a, b, &sa, &sb);
+            update_tray_tip(hwnd, &sa);
             LRESULT(0)
         }
         WM_APP_TRAY => {
             match (lp.0 as u32) & 0xFFFF {
-                WM_LBUTTONUP => show(Mode::All),
+                WM_LBUTTONUP => show(Mode::All, false),
                 WM_RBUTTONUP | WM_CONTEXTMENU => tray_menu(hwnd),
                 _ => {}
             }
@@ -296,20 +306,26 @@ fn take_pending() {
     }
 }
 
-fn show(mode: Mode) {
+fn show(mode: Mode, toggle: bool) {
     take_pending();
-    let Some((ui, explorer_scope)) = with_state(|s| (s.ui, s.explorer_scope)) else { return };
+    let Some((ui, explorer_scope, last_mode)) = with_state(|s| (s.ui, s.explorer_scope, s.last_mode)) else { return };
     unsafe {
         let fg = GetForegroundWindow();
-        if fg == ui && IsWindowVisible(ui).as_bool() {
+        let already_up = fg == ui && IsWindowVisible(ui).as_bool();
+        if toggle && already_up && last_mode == mode {
             with_state(|s| (s.send)(Event::Hide));
             return;
         }
-        let prev = fg.0 as isize;
+        let prev = if already_up { 0 } else { fg.0 as isize };
         let scope = if explorer_scope && mode == Mode::All { explorer::current(prev) } else { None };
         let wins = wins::list();
-        with_state(|s| (s.send)(Event::Show { scope, wins, mode }));
-        place(ui, fg);
+        with_state(|s| {
+            s.last_mode = mode;
+            (s.send)(Event::Show { scope, wins, mode });
+        });
+        if !already_up {
+            place(ui, fg);
+        }
         let _ = ShowWindow(ui, SW_SHOW);
         if !SetForegroundWindow(ui).as_bool() {
             wins::tap_alt();
@@ -350,8 +366,9 @@ pub fn hide(ui: isize) {
     }
 }
 
-/// Removes the tray icon and exits.
+/// Removes the tray icon and exits, after closing the file of a recording in progress.
 pub fn quit() -> ! {
+    crate::record::finish();
     unsafe {
         if let Ok(hwnd) = FindWindowW(CLASS, PCWSTR::null()) {
             remove_tray(hwnd);
