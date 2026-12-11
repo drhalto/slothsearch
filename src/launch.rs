@@ -49,6 +49,13 @@ pub enum Act {
     Recycle,
     /// A repo's project note (the app knows which note that is).
     OpenNote,
+    Resume,
+    SearchInside,
+    PinClip,
+    CopyClip,
+    DropClip,
+    FillDialog,
+    Shelf,
 }
 
 pub struct Action {
@@ -130,6 +137,21 @@ pub fn actions(item: &Item, scope: Option<&Scope>) -> Vec<Action> {
             v.push(a(Act::CopyPath, "Copy link", "Ctrl+Shift+C", glyph::COPY));
         }
         Target::Web { .. } => v.push(a(Act::Open, "Search", "Enter", glyph::GLOBE)),
+        Target::Tool(t) => {
+            use crate::model::Tool;
+            match t {
+                Tool::Match { .. } => {
+                    v.push(a(Act::Open, "Go to line in VS Code", "Enter", glyph::CODE));
+                    v.push(a(Act::Reveal, "Show in Explorer", "Ctrl+Enter", glyph::FOLDER));
+                    v.push(a(Act::CopyPath, "Copy path", "Ctrl+Shift+C", glyph::COPY));
+                }
+                Tool::Provider(_) => v.push(a(Act::Open, "Search in browser", "Enter", glyph::GLOBE)),
+                Tool::Clip(_, verb) => v.push(a(Act::Open, verb.label(), "Enter", glyph::COPY)),
+                Tool::Shelf(op) => v.push(a(Act::Open, op.label(), "Enter", glyph::FOLDER)),
+                Tool::Collected(_) => v.push(a(Act::Open, "Remove from shelf", "Enter", glyph::CLOSE)),
+                Tool::Info => v.push(a(Act::Open, "Back", "Enter", glyph::RETURN)),
+            }
+        }
         Target::Complete { .. } => v.push(a(Act::Open, "Use this filter", "Enter", glyph::FILTER)),
     }
     if item.key().is_some() {
@@ -171,7 +193,19 @@ pub fn run(act: Act, item: &Item, env: &Env) -> Outcome {
     let t = &item.target;
     match act {
         Act::Forget => Outcome::Forget,
-        Act::Favorite | Act::MoveUp | Act::MoveDown | Act::Rename | Act::Recycle | Act::OpenNote => Outcome::Error("Not available here".into()),
+        Act::Resume
+        | Act::SearchInside
+        | Act::PinClip
+        | Act::CopyClip
+        | Act::DropClip
+        | Act::FillDialog
+        | Act::Shelf
+        | Act::Favorite
+        | Act::MoveUp
+        | Act::MoveDown
+        | Act::Rename
+        | Act::Recycle
+        | Act::OpenNote => Outcome::Error("Not available here".into()),
         Act::Open => open(item, env),
         Act::Reveal => match t {
             Target::Project { path } => done(shell(None, path, None)),
@@ -280,6 +314,11 @@ fn open(item: &Item, env: &Env) -> Outcome {
             }
             None => done(shell(None, url, None)),
         },
+        Target::Tool(crate::model::Tool::Match { path, line, .. }) => {
+            done(code().is_some_and(|exe| Command::new(exe).arg("--goto").arg(format!("{path}:{line}")).spawn().is_ok()))
+        }
+        Target::Tool(crate::model::Tool::Provider(url)) => done(crate::quick::web(url) && shell(None, url, None)),
+        Target::Tool(_) => Outcome::Error("Unavailable action".into()),
         Target::Web { query } => done(shell(None, &crate::search::web_search_url(env.web_search, query), None)),
         Target::Complete { query } => Outcome::SetQuery(query.clone()),
     }
@@ -392,13 +431,16 @@ fn hidden(exe: &str, args: &[&str]) -> bool {
 }
 
 pub fn editor(path: &str) -> bool {
+    code().is_some_and(|code| Command::new(code).arg(path).spawn().is_ok())
+}
+fn code() -> Option<PathBuf> {
     let installs = [
         std::env::var_os("LOCALAPPDATA").map(|p| PathBuf::from(p).join("Programs").join("Microsoft VS Code")),
         std::env::var_os("ProgramFiles").map(|p| PathBuf::from(p).join("Microsoft VS Code")),
         std::env::var_os("ProgramFiles(x86)").map(|p| PathBuf::from(p).join("Microsoft VS Code")),
     ];
     let search_path = std::env::var_os("PATH");
-    code_executable(installs.into_iter().flatten(), search_path.as_deref()).is_some_and(|code| Command::new(code).arg(path).spawn().is_ok())
+    code_executable(installs.into_iter().flatten(), search_path.as_deref())
 }
 
 /// Resolve user/system installs and PATH/portable installs to the native executable.
@@ -428,7 +470,7 @@ fn code_executable(installs: impl IntoIterator<Item = PathBuf>, search_path: Opt
 /// Windows Terminal in `dir`, optionally running a command in PowerShell. The folder is
 /// handed over as the working directory, never on the command line: Windows Terminal
 /// splits its arguments at every `;`, even a quoted one, and runs what follows.
-fn terminal(dir: &str, run: Option<&str>) -> bool {
+pub fn terminal(dir: &str, run: Option<&str>) -> bool {
     let mut c = Command::new("wt.exe");
     c.current_dir(dir).args(["-d", "."]);
     if let Some(cmd) = run {

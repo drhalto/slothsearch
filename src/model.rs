@@ -39,6 +39,8 @@ impl Kind {
 /// What activating a row acts on. Serializable so recents can be rebuilt from history.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub enum Target {
+    #[serde(skip)]
+    Tool(Tool),
     App {
         id: String,
         exe: Option<String>,
@@ -80,11 +82,21 @@ pub enum Target {
     },
 }
 
+#[derive(Clone, Debug, PartialEq)]
+pub enum Tool {
+    Provider(String),
+    Match { path: String, line: u64, excerpt: String },
+    Clip(u64, crate::clipboard::Verb),
+    Shelf(crate::shelf::Operation),
+    Collected(String),
+    Info,
+}
+
 impl Target {
     /// The file-system path this target lives at, when it has one.
     pub fn path(&self) -> Option<&str> {
         match self {
-            Target::Path { path, .. } | Target::Project { path } => Some(path),
+            Target::Path { path, .. } | Target::Project { path } | Target::Tool(Tool::Match { path, .. }) => Some(path),
             Target::App { exe: Some(e), .. } => Some(e),
             Target::Window { exe, .. } if !exe.is_empty() => Some(exe),
             _ => None,
@@ -156,7 +168,9 @@ pub fn target_key(t: &Target) -> Option<String> {
         Target::Project { path } => format!("project:{}", path.to_lowercase()),
         Target::Command { id } => format!("cmd:{id}"),
         Target::Url { url } => format!("url:{url}"),
-        Target::Window { .. } | Target::Calc { .. } | Target::Color { .. } | Target::Web { .. } | Target::Complete { .. } => return None,
+        Target::Tool(_) | Target::Window { .. } | Target::Calc { .. } | Target::Color { .. } | Target::Web { .. } | Target::Complete { .. } => {
+            return None;
+        }
     })
 }
 

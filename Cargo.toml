@@ -7,6 +7,11 @@ license = "MIT"
 publish = false
 
 [dependencies]
+arboard = "3.6"
+image = { version = "0.25", default-features = false, features = ["png", "jpeg"] }
+qrcode = { version = "0.14", default-features = false, features = ["image"] }
+url = "2.5"
+zip = { version = "6", default-features = false, features = ["deflate-flate2-zlib-rs"] }
 eframe = { version = "0.36", default-features = false, features = ["glow", "accesskit", "default_fonts"] }
 nucleo-matcher = "0.3"
 png = "0.18"
@@ -21,6 +26,11 @@ wry = { version = "0.57", default-features = false }
 [dependencies.windows]
 version = "0.62"
 features = [
+    "Globalization",
+    "Graphics_Imaging",
+    "Media_Ocr",
+    "Storage_Streams",
+    "Win32_System_WinRT",
     "Win32_Foundation",
     "Win32_Graphics_Dwm",
     "Win32_Graphics_Gdi",

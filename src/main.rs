@@ -5,9 +5,13 @@
 mod app;
 mod apps;
 mod calc;
+mod clipboard;
 mod colorpick;
 mod commands;
 mod config;
+mod content;
+mod desktop;
+mod diagnostics;
 mod everything;
 mod explorer;
 mod favorites;
@@ -19,8 +23,10 @@ mod model;
 mod overlay;
 mod projectcard;
 mod projects;
+mod quick;
 mod record;
 mod search;
+mod shelf;
 mod shell;
 mod snip;
 mod theme;
@@ -72,6 +78,7 @@ fn main() {
 fn cli(cmd: &str, rest: &[String]) {
     let text = rest.join(" ");
     match cmd {
+        "misses" => diagnostics::report(config::load().0.tools.diagnostics_days),
         "query" => {
             let t = std::time::Instant::now();
             let (cfg, _) = config::load();
@@ -169,6 +176,6 @@ fn cli(cmd: &str, rest: &[String]) {
                 Err(e) => println!("{:?} {e:?}", t.elapsed()),
             }
         }
-        _ => println!("usage: slothsearch [query <text> | apps [filter] | wins | calc <expr> | card <repo folder>]"),
+        _ => println!("usage: slothsearch [query <text> | apps [filter] | wins | calc <expr> | card <repo folder> | misses]"),
     }
 }

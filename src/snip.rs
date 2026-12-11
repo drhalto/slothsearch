@@ -1,6 +1,6 @@
 //! The snipping tool, laid out like Windows' own: the screen freezes and dims, and a
 //! small toolbar at the top picks how to snip (a dragged rectangle, a window, or a whole
-//! screen). The snip goes to the clipboard and opens in a preview, where Save as asks
+//! screen). The snip opens in an editor, where Save as asks
 //! where to put the PNG. Esc, a right click or the toolbar's close button cancels.
 
 use std::cell::RefCell;
@@ -14,6 +14,7 @@ use windows::core::{BOOL, w};
 
 use crate::overlay::{self, Dib, Frozen, colorref};
 
+mod markup;
 mod preview;
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -159,9 +160,8 @@ pub fn snip(closed: impl FnOnce(Option<Result<Outcome, String>>)) {
     drop(s);
     match shot {
         Ok(shot) => {
-            let copied = shot.copy();
             closed(Some(Ok(Outcome::Image)));
-            preview::show(shot, copied);
+            preview::show(shot);
         }
         Err(e) => closed(Some(Err(e))),
     }
@@ -227,9 +227,6 @@ fn bar_layout(at: POINT, origin: POINT) -> Bar {
 /// A finished picture: what the preview shows, and the bytes it copies and saves.
 struct Shot {
     img: Dib,
-    png: Vec<u8>,
-    /// The same picture as CF_DIB: a BITMAPINFOHEADER, then bottom-up BGRA rows.
-    clip: Vec<u8>,
     /// Where it was taken, in screen coordinates; the preview opens on that monitor.
     at: RECT,
     /// Where Save as starts: Pictures\Screenshots, named for when it was taken.
@@ -244,12 +241,18 @@ impl Shot {
         unsafe {
             let _ = BitBlt(img.dc, 0, 0, w, h, Some(dib.dc), r.left, r.top, SRCCOPY);
         }
-        let px = img.pixels();
+        Ok(Shot { img, at, suggested: screenshot_path() })
+    }
+
+    // Encode from the flattened pixels at export time. Never keep a pre-redaction PNG.
+    fn encoded(&self) -> Result<(Vec<u8>, Vec<u8>), String> {
+        let (w, h) = (self.img.w, self.img.h);
+        let px = self.img.pixels();
         let row = |y: i32| &px[(y * w * 4) as usize..((y + 1) * w * 4) as usize];
 
         let mut rgb = Vec::with_capacity((w * h * 3) as usize);
         for y in 0..h {
-            for p in row(y).chunks_exact(4) {
+            for p in row(y).as_chunks::<4>().0 {
                 rgb.extend_from_slice(&[p[2], p[1], p[0]]);
             }
         }
@@ -272,16 +275,16 @@ impl Shot {
             clip.extend_from_slice(&v.to_le_bytes());
         }
         for y in (0..h).rev() {
-            for p in row(y).chunks_exact(4) {
+            for p in row(y).as_chunks::<4>().0 {
                 clip.extend_from_slice(&[p[0], p[1], p[2], 255]);
             }
         }
-        Ok(Shot { img, png, clip, at, suggested: screenshot_path() })
+        Ok((png, clip))
     }
 
     /// Puts it on the clipboard, as a bitmap and as PNG.
     fn copy(&self) -> bool {
-        crate::launch::copy_image(&self.clip, &self.png)
+        self.encoded().is_ok_and(|(png, clip)| crate::launch::copy_image(&clip, &png))
     }
 }
 

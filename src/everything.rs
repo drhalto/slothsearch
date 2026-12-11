@@ -233,7 +233,7 @@ fn string_at(b: &[u8], at: usize) -> Option<(String, usize)> {
     let end = start.checked_add(byte_len)?;
     let next = end.checked_add(2)?;
     let bytes = b.get(start..end)?;
-    let units: Vec<u16> = bytes.chunks_exact(2).map(|c| u16::from_le_bytes([c[0], c[1]])).collect();
+    let units: Vec<u16> = bytes.as_chunks::<2>().0.iter().copied().map(u16::from_le_bytes).collect();
     Some((from_wide(&units), next))
 }
 

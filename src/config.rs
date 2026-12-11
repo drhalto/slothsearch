@@ -71,10 +71,73 @@ max_files = 12
 
 # "system", "dark" or "light".
 theme = "system"
+
+# Clipboard tools run locally. History is memory-only and off by default.
+clipboard_hotkey = "Alt+Shift+V"
+clipboard_history = false
+clipboard_actions = true
+clipboard_minutes = 60
+clipboard_exclude = ["1Password", "KeePass", "KeePassXC", "Bitwarden", "ProtonPass"]
+# Zero disables recording search diagnostics.
+diagnostics_days = 0
+# Folders for /text searches. Empty searches discovered local Git projects.
+content_roots = []
+# aliases = { ss = "SlothSearch", dl = "downloads", dash = "https://example.org" }
+# providers = { docs = "https://docs.rs/releases/search?query={}" }
+# workspaces = { SlothSearch = { editor = true, terminal = true, note = true, remote = true, urls = ["http://localhost:3000"] } }
 "#;
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(default)]
+pub struct Workspace {
+    pub editor: bool,
+    pub terminal: bool,
+    pub note: bool,
+    pub remote: bool,
+    pub urls: Vec<String>,
+}
+
+impl Default for Workspace {
+    fn default() -> Self {
+        Self { editor: true, terminal: true, note: true, remote: false, urls: Vec::new() }
+    }
+}
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(default)]
+pub struct Tools {
+    pub clipboard_hotkey: String,
+    pub clipboard_history: bool,
+    pub clipboard_actions: bool,
+    pub clipboard_minutes: u64,
+    pub clipboard_exclude: Vec<String>,
+    pub diagnostics_days: u64,
+    pub content_roots: Vec<String>,
+    pub aliases: std::collections::BTreeMap<String, String>,
+    pub providers: std::collections::BTreeMap<String, String>,
+    pub workspaces: std::collections::BTreeMap<String, Workspace>,
+}
+
+impl Default for Tools {
+    fn default() -> Self {
+        Self {
+            clipboard_hotkey: "Alt+Shift+V".into(),
+            clipboard_history: false,
+            clipboard_actions: true,
+            clipboard_minutes: 60,
+            clipboard_exclude: ["1Password", "KeePass", "KeePassXC", "Bitwarden", "ProtonPass"].map(String::from).into(),
+            diagnostics_days: 0,
+            content_roots: vec![],
+            aliases: Default::default(),
+            providers: Default::default(),
+            workspaces: Default::default(),
+        }
+    }
+}
 
 #[derive(Debug, Clone)]
 pub struct Config {
+    pub tools: Tools,
     pub hotkey: String,
     pub switcher_hotkey: String,
     pub explorer_scope: bool,
@@ -90,6 +153,8 @@ pub struct Config {
 /// What a config file may contain; anything left out comes from `DEFAULT`.
 #[derive(Debug, Default, Deserialize)]
 struct Raw {
+    #[serde(flatten)]
+    tools: Tools,
     hotkey: Option<String>,
     switcher_hotkey: Option<String>,
     explorer_scope: Option<bool>,
@@ -104,6 +169,7 @@ struct Raw {
 impl Raw {
     fn over(self, d: Config) -> Config {
         Config {
+            tools: self.tools,
             hotkey: self.hotkey.unwrap_or(d.hotkey),
             switcher_hotkey: self.switcher_hotkey.unwrap_or(d.switcher_hotkey),
             explorer_scope: self.explorer_scope.unwrap_or(d.explorer_scope),
@@ -121,6 +187,7 @@ impl Default for Config {
     fn default() -> Self {
         let raw: Raw = toml::from_str(DEFAULT).expect("default config parses");
         Config {
+            tools: raw.tools,
             hotkey: raw.hotkey.unwrap(),
             switcher_hotkey: raw.switcher_hotkey.unwrap(),
             explorer_scope: raw.explorer_scope.unwrap(),
@@ -174,6 +241,9 @@ fn expand(mut c: Config) -> Config {
     let home = crate::util::home();
     for e in &mut c.exclude {
         *e = e.replace("%USERPROFILE%", &home);
+    }
+    for p in c.tools.content_roots.iter_mut().chain(c.tools.aliases.values_mut()) {
+        *p = p.replace("%USERPROFILE%", &home);
     }
     let notes = c.notes.trim();
     if let Some(rest) = notes.strip_prefix("~/").or_else(|| notes.strip_prefix("~\\")) {
@@ -235,6 +305,26 @@ fn key_code(k: &str) -> Option<u32> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn tool_config_is_optional_and_overridable() {
+        let cfg = toml::from_str::<Raw>(
+            r#"
+            clipboard_history=true
+            aliases = { ss = "Project" }
+            providers = { test = "https://example.com/?q={}" }
+            workspaces = { Project = { terminal = false, urls = ["http://localhost:8080"] } }
+        "#,
+        )
+        .unwrap()
+        .over(Config::default());
+        assert!(cfg.tools.clipboard_history);
+        assert_eq!(cfg.tools.clipboard_hotkey, "Alt+Shift+V");
+        assert_eq!(cfg.tools.aliases["ss"], "Project");
+        assert!(cfg.tools.workspaces["Project"].editor);
+        assert!(!cfg.tools.workspaces["Project"].terminal);
+        assert_eq!(cfg.tools.diagnostics_days, 0);
+    }
 
     #[test]
     fn default_parses() {

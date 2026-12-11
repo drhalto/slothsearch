@@ -50,7 +50,7 @@ impl Notes {
         self.0.lock().is_ok_and(|i| i.find(folder).is_some())
     }
 
-    fn find(&self, folder: &str) -> Option<PathBuf> {
+    pub fn find(&self, folder: &str) -> Option<PathBuf> {
         self.0.lock().ok()?.find(folder).map(Path::to_path_buf)
     }
 

@@ -40,6 +40,10 @@ const HEADER_H: f32 = 28.0;
 const RADIUS: u8 = 14;
 
 pub enum Msg {
+    StorageWarning(String),
+    Content(u64, Section),
+    Clipboard(u64, Option<crate::clipboard::Data>),
+    Utility(Result<String, String>, Option<Vec<String>>),
     Shell(ShellEvent),
     Apps(Vec<App>),
     MissingPaths(std::collections::HashSet<String>),
@@ -137,6 +141,7 @@ fn combo(key: Key, m: Modifiers) -> Option<String> {
         Key::P => "P",
         Key::S => "S",
         Key::O => "O",
+        Key::B => "B",
         _ => return None,
     };
     let mut s = String::new();
@@ -158,6 +163,7 @@ fn combo(key: Key, m: Modifiers) -> Option<String> {
 }
 
 pub struct SlothSearch {
+    extra: tools::Extras,
     hwnd: isize,
     tx: Sender<Msg>,
     rx: Receiver<Msg>,
@@ -262,7 +268,7 @@ pub struct SlothSearch {
     away: Option<Restore>,
     /// Applied on the next show (a screen tool's way back).
     restore: Option<Restore>,
-    /// The multi-selection (Ctrl+click, Shift+click, Shift+arrows): file and folder paths,
+    /// The session shelf holds paths across searches and launcher openings,
     /// kept across searches so you can gather files from all over, then drag, copy or
     /// recycle them together.
     marked: Vec<String>,
@@ -297,7 +303,7 @@ impl SlothSearch {
         };
         {
             let (tx, ctx) = (tx.clone(), ctx.clone());
-            shell::spawn(hwnd, cfg.hotkey.clone(), cfg.switcher_hotkey.clone(), cfg.explorer_scope, move |e| {
+            shell::spawn(hwnd, cfg.hotkey.clone(), cfg.switcher_hotkey.clone(), cfg.tools.clipboard_hotkey.clone(), cfg.explorer_scope, move |e| {
                 let _ = tx.send(Msg::Shell(e));
                 ctx.request_repaint();
             });
@@ -332,7 +338,9 @@ impl SlothSearch {
                 ctx.request_repaint();
             })
         };
+        let extra = tools::Extras::new(ctx.clone(), tx.clone(), &cfg.tools);
         SlothSearch {
+            extra,
             hwnd,
             tx,
             rx,
@@ -479,7 +487,7 @@ impl SlothSearch {
                 return;
             }
         };
-        shell::update_settings(&cfg.hotkey, &cfg.switcher_hotkey, cfg.explorer_scope);
+        shell::update_settings(&cfg.hotkey, &cfg.switcher_hotkey, &cfg.tools.clipboard_hotkey, cfg.explorer_scope);
         let pal = theme::palette(theme::wants_dark(&cfg.theme));
         if pal.dark != self.pal.dark {
             // The page in the preview was drawn for the other theme.
@@ -489,6 +497,7 @@ impl SlothSearch {
         if cfg.notes != self.engine.cfg.notes {
             self.cards.clear();
         }
+        self.extra.reconfigure(&cfg.tools);
         self.engine.cfg = cfg;
         self.warning = err;
         self.built = None;
@@ -526,8 +535,46 @@ impl SlothSearch {
 
     fn handle(&mut self, msg: Msg, ctx: &egui::Context) {
         match msg {
-            Msg::Shell(ShellEvent::Show { scope, wins, mode }) => {
+            Msg::StorageWarning(e) => self.warning = Some(e),
+            Msg::Content(id, section) => {
+                if self.req_id == id && self.visible && self.content_query().is_some() {
+                    self.extra.content = Some(section);
+                    self.pending_since = None;
+                    self.rebuild();
+                }
+            }
+            Msg::Clipboard(id, data) => self.receive_clip(id, data),
+            Msg::Utility(result, cleared) => {
+                self.extra.busy = false;
+                if result.is_ok()
+                    && let Some(paths) = cleared
+                {
+                    self.marked.retain(|p| !paths.contains(p));
+                    self.rebuild();
+                }
+                if !self.visible {
+                    self.extra.notice = Some(result);
+                } else {
+                    self.utility_result(result);
+                }
+            }
+            Msg::Shell(ShellEvent::ClipboardChanged) => {
+                if self.engine.cfg.tools.clipboard_history
+                    || (self.visible && (self.mode == Mode::Clipboard || self.engine.cfg.tools.clipboard_actions))
+                {
+                    self.request_clip();
+                }
+            }
+            Msg::Shell(ShellEvent::Show { prev, scope, wins, mode }) => {
+                if prev != 0 {
+                    self.extra.origin = crate::desktop::Origin::capture(prev);
+                }
+                self.extra.after_hide = None;
                 self.reload_config_if_changed();
+                self.extra.clips.prune(&self.engine.cfg.tools);
+                if mode == Mode::Clipboard || self.engine.cfg.tools.clipboard_actions || self.engine.cfg.tools.clipboard_history {
+                    self.request_clip();
+                }
                 self.held.clear();
                 self.previews.clear();
                 self.deferred_enter = None;
@@ -547,14 +594,11 @@ impl SlothSearch {
                 self.check_home(ctx);
                 let long_gone = self.hidden_at.is_none_or(|t| t.elapsed() > Duration::from_secs(90));
                 let fresh = long_gone || scope != self.scope || mode != self.mode;
-                if long_gone {
-                    self.marked.clear();
-                }
                 // If reopened during the 2-frame hide before an overlay spawned, cancel that pending launch.
                 if self.overlay_start.take().is_some() {
                     self.away = None;
                 }
-                if fresh || scope.is_some() {
+                if fresh || scope.is_some() || matches!(mode, Mode::Clipboard | Mode::Shelf) {
                     self.query.clear();
                     self.filter = None;
                 } else {
@@ -573,6 +617,9 @@ impl SlothSearch {
                 self.menu = None;
                 self.armed = None;
                 self.toast = None;
+                if let Some(result) = self.extra.notice.take() {
+                    self.utility_result(result);
+                }
                 self.user_moved = false;
                 self.selected = 0;
                 self.built = None;
@@ -618,6 +665,13 @@ impl SlothSearch {
             }
             Msg::Projects(v) => {
                 if !v.is_empty() {
+                    if self.engine.projects.is_empty()
+                        && self.content_query().is_some()
+                        && self.scope.is_none()
+                        && self.engine.cfg.tools.content_roots.is_empty()
+                    {
+                        self.built = None;
+                    }
                     self.engine.projects = v;
                     if self.visible {
                         self.rebuild();
@@ -638,6 +692,9 @@ impl SlothSearch {
                     self.files_ms = r.elapsed.as_millis();
                     self.pending_since = None;
                     self.rebuild();
+                    if self.visible && self.engine.cfg.tools.diagnostics_days > 0 && self.files.iter().all(Result::is_ok) {
+                        self.extra.pending_sample = Some(Instant::now() + Duration::from_millis(650));
+                    }
                 }
             }
             Msg::Icon(key, size, img) => {
@@ -667,7 +724,7 @@ impl SlothSearch {
                 self.restore = Some(r);
             }
             Msg::Snipped(outcome) => match outcome {
-                // Done: the snip is on the clipboard, in its preview, and the launcher stays away.
+                // The editor owns this snip until the user exports or closes it.
                 Some(Ok(Snipped::Image)) => self.away = None,
                 // A recording: back with the new file as the search, ready to open or drag.
                 Some(Ok(Snipped::Video { path, copied })) => {
@@ -767,7 +824,11 @@ impl SlothSearch {
     /// Re-runs the search when the text, scope or mode changed since the last build.
     /// A finished `type:x ` token (followed by a space) becomes the filter chip.
     fn chipify(&mut self) {
-        if self.renaming.is_some() || !self.query.contains(char::is_whitespace) {
+        if matches!(self.mode, Mode::Clipboard | Mode::Shelf)
+            || self.query.starts_with('/')
+            || self.renaming.is_some()
+            || !self.query.contains(char::is_whitespace)
+        {
             return;
         }
         let mut kept = Vec::new();
@@ -791,6 +852,9 @@ impl SlothSearch {
     /// The filter in effect: one still being typed (`type:pdf` before the space) wins
     /// over the chip. Returns it with the rest of the search.
     fn effective(&self) -> (Option<Filter>, String) {
+        if matches!(self.mode, Mode::Clipboard | Mode::Shelf) || self.query.starts_with('/') {
+            return (None, self.query.clone());
+        }
         let (inline, rest) = filters::parse(&self.query);
         // Half-typed ("type:p" on the way to "type:pdf") isn't a filter yet.
         let inline = inline.filter(|_| filters::suggestions(&self.query).is_empty());
@@ -817,10 +881,19 @@ impl SlothSearch {
         }
         self.deferred_enter = None;
         self.req_id += 1;
+        self.extra.pending_sample = None;
         let (filter, rest) = self.effective();
+        self.extra.generation.store(self.req_id, std::sync::atomic::Ordering::Relaxed);
+        self.extra.content = None;
+        self.files_ms = 0;
+        if let Some(q) = self.content_query() {
+            self.start_content(q);
+            self.rebuild();
+            return;
+        }
         let searches = match self.mode {
             _ if self.renaming.is_some() => Vec::new(),
-            Mode::Windows => Vec::new(),
+            Mode::Windows | Mode::Clipboard | Mode::Shelf => Vec::new(),
             Mode::All => self.engine.searches(&rest, self.scope.as_ref(), filter.as_ref()),
         };
         // A different folder/type needs a fresh result set (including its total).
@@ -865,6 +938,9 @@ impl SlothSearch {
                 }
                 vec![Section { title: "Rename favorite \u{00B7} Enter saves, Esc cancels".into(), items: vec![row] }]
             }
+            (None, Mode::Clipboard) => self.extra.clips.sections(&self.query, true, &self.engine.cfg.tools),
+            (None, Mode::Shelf) => crate::shelf::sections(&self.marked, &self.query),
+            (None, Mode::All) if self.content_query().is_some() => self.extra.content.clone().into_iter().collect(),
             (None, Mode::Windows) => self.engine.window_sections(&rest),
             (None, Mode::All) => {
                 match self.engine.filter_suggestions(&self.query) {
@@ -879,6 +955,9 @@ impl SlothSearch {
                 }
             }
         };
+        if self.is_home() && self.renaming.is_none() {
+            self.sections.extend(self.extra.clips.sections("", false, &self.engine.cfg.tools));
+        }
         self.flat = self.sections.iter().enumerate().flat_map(|(si, s)| (0..s.items.len()).map(move |ii| (si, ii))).collect();
         let kept = keep.and_then(|k| self.flat.iter().position(|&(s, i)| self.sections[s].items[i].target == k));
         self.selected = kept.unwrap_or(0);
@@ -922,6 +1001,8 @@ impl SlothSearch {
     fn begin_hide(&mut self) {
         if self.visible && self.hiding == 0 {
             self.hiding = 2;
+            self.extra.pending_sample = None;
+            self.extra.generation.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
             self.web_wait = None;
             self.previews.clear();
             self.deferred_enter = None;
@@ -977,6 +1058,13 @@ impl SlothSearch {
         let Some(&(s, i)) = self.flat.get(flat_index) else { return };
         let item = self.sections[s].items[i].clone();
 
+        if self.run_tool(act, &item) {
+            return;
+        }
+        if act == Act::Open && self.extra.origin.is_dialog() && matches!(item.target, Target::Path { .. } | Target::Project { .. }) {
+            self.fill_dialog(&item);
+            return;
+        }
         // Favorites live here, not in launch.rs.
         match act {
             Act::Favorite => {
@@ -1020,7 +1108,7 @@ impl SlothSearch {
                 return;
             }
             // With several rows picked, copying takes all of them.
-            Act::CopyFile | Act::CopyPath if !self.marked.is_empty() => {
+            Act::CopyFile | Act::CopyPath if !self.marked.is_empty() && row_path(&item).is_some() => {
                 let paths = self.chosen(&item);
                 let ok = if act == Act::CopyFile {
                     launch::copy_files(&paths.iter().map(String::as_str).collect::<Vec<_>>())
@@ -1052,6 +1140,9 @@ impl SlothSearch {
 
         let env = launch::Env { scope: self.scope.as_ref(), web_search: &self.engine.cfg.web_search };
         let outcome = launch::run(act, &item, &env);
+        if !matches!(outcome, Outcome::Error(_) | Outcome::Forget | Outcome::SetQuery(_)) && item.key().is_some() {
+            self.sample(Some(flat_index + 1), false);
+        }
         // "Show all N matches in Everything" is a search, not a place to come back to.
         let passing = matches!(&item.target, Target::Url { url } if url.starts_with("everything:"));
         if !matches!(outcome, Outcome::Error(_) | Outcome::Forget)
@@ -1210,11 +1301,14 @@ impl SlothSearch {
                     self.toast = Some(("Everything isn't installed: winget install voidtools.Everything".into(), Instant::now(), true));
                 }
             }
+            AppCmd::Clipboard => self.enter_tool(Mode::Clipboard),
+            AppCmd::Shelf => self.enter_tool(Mode::Shelf),
             AppCmd::ClearHistory => {
                 if let Err(e) = self.engine.history.clear() {
                     return self.show_error(e);
                 }
                 self.built = None;
+                let _ = self.extra.stats.send(crate::diagnostics::Job::Prune(0));
                 self.toast = say("History cleared");
             }
             AppCmd::PickColor => self.start_pick(),
@@ -1224,6 +1318,7 @@ impl SlothSearch {
 }
 
 mod preview;
+mod tools;
 mod view;
 
 static CTX: std::sync::OnceLock<egui::Context> = std::sync::OnceLock::new();
@@ -1242,7 +1337,7 @@ fn brand_texture(ctx: &egui::Context, name: &str, rgba: &[u8], side: usize) -> T
 /// The path a row can be dragged, copied, recycled or multi-selected as.
 fn row_path(item: &Item) -> Option<&str> {
     match &item.target {
-        Target::Path { path, .. } | Target::Project { path } => Some(path),
+        Target::Path { path, .. } | Target::Project { path } | Target::Tool(crate::model::Tool::Collected(path)) => Some(path),
         _ => None,
     }
 }

@@ -216,7 +216,7 @@ fn constant(name: &str) -> Option<f64> {
         "pi" | "π" => std::f64::consts::PI,
         "e" => std::f64::consts::E,
         "tau" | "τ" => std::f64::consts::TAU,
-        "phi" | "φ" => 1.618_033_988_749_895,
+        "phi" | "φ" => (1.0 + 5.0_f64.sqrt()) / 2.0,
         _ => return None,
     })
 }

@@ -30,6 +30,7 @@ pub const WM_APP_HOTKEYS: u32 = WM_APP + 3;
 
 const HOTKEY_MAIN: i32 = 1;
 const HOTKEY_SWITCH: i32 = 2;
+const HOTKEY_CLIP: i32 = 3;
 
 /// Launcher window size in logical pixels (the panel plus room for its shadow).
 pub const WIN_W: f32 = 868.0;
@@ -42,6 +43,8 @@ pub const MARGIN: f32 = 24.0;
 pub enum Mode {
     All,
     Windows,
+    Clipboard,
+    Shelf,
 }
 
 pub enum TrayCmd {
@@ -50,7 +53,9 @@ pub enum TrayCmd {
 }
 
 pub enum Event {
+    ClipboardChanged,
     Show {
+        prev: isize,
         scope: Option<Scope>,
         wins: Vec<Win>,
         mode: Mode,
@@ -66,7 +71,7 @@ struct State {
     send: Box<dyn Fn(Event)>,
     explorer_scope: bool,
     taskbar_created: u32,
-    hotkeys: (String, String),
+    hotkeys: (String, String, String),
     last_mode: Mode,
 }
 
@@ -83,7 +88,7 @@ fn unpack(v: usize) -> Option<Hotkey> {
 }
 
 /// Spawns the shell thread. Returns once the hidden window exists.
-pub fn spawn(ui: isize, hotkey: String, switcher: String, explorer_scope: bool, send: impl Fn(Event) + Send + 'static) {
+pub fn spawn(ui: isize, hotkey: String, switcher: String, clipboard: String, explorer_scope: bool, send: impl Fn(Event) + Send + 'static) {
     let (ready_tx, ready_rx) = std::sync::mpsc::channel();
     std::thread::Builder::new()
         .name("shell".into())
@@ -109,11 +114,12 @@ pub fn spawn(ui: isize, hotkey: String, switcher: String, explorer_scope: bool, 
                     send: Box::new(send),
                     explorer_scope,
                     taskbar_created,
-                    hotkeys: (hotkey.clone(), switcher.clone()),
+                    hotkeys: (hotkey.clone(), switcher.clone(), clipboard.clone()),
                     last_mode: Mode::All,
                 })
             });
-            register_hotkeys(hwnd, parse_hotkey(&hotkey), parse_hotkey(&switcher), &hotkey, &switcher);
+            register_hotkeys(hwnd, parse_hotkey(&hotkey), parse_hotkey(&switcher), &hotkey, &switcher, &clipboard);
+            let _ = windows::Win32::System::DataExchange::AddClipboardFormatListener(hwnd);
             add_tray(hwnd, &hotkey);
             let _ = ready_tx.send(());
 
@@ -127,12 +133,13 @@ pub fn spawn(ui: isize, hotkey: String, switcher: String, explorer_scope: bool, 
     let _ = ready_rx.recv();
 }
 
-fn register_hotkeys(hwnd: HWND, main: Option<Hotkey>, switch: Option<Hotkey>, main_s: &str, switch_s: &str) {
+fn register_hotkeys(hwnd: HWND, main: Option<Hotkey>, switch: Option<Hotkey>, main_s: &str, switch_s: &str, clip: &str) {
     let mut failed = Vec::new();
     unsafe {
         let _ = UnregisterHotKey(Some(hwnd), HOTKEY_MAIN);
         let _ = UnregisterHotKey(Some(hwnd), HOTKEY_SWITCH);
-        for (id, hk, name) in [(HOTKEY_MAIN, main, main_s), (HOTKEY_SWITCH, switch, switch_s)] {
+        let _ = UnregisterHotKey(Some(hwnd), HOTKEY_CLIP);
+        for (id, hk, name) in [(HOTKEY_MAIN, main, main_s), (HOTKEY_SWITCH, switch, switch_s), (HOTKEY_CLIP, parse_hotkey(clip), clip)] {
             let Some(hk) = hk else {
                 if !name.trim().is_empty() {
                     failed.push(format!("{name} (not a key SlothSearch knows)"));
@@ -224,9 +231,14 @@ fn tray_menu(hwnd: HWND) {
 
 unsafe extern "system" fn proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
     match msg {
+        WM_CLIPBOARDUPDATE => {
+            with_state(|s| (s.send)(Event::ClipboardChanged));
+            LRESULT(0)
+        }
         WM_HOTKEY => {
             match wp.0 as i32 {
                 HOTKEY_MAIN => show(Mode::All, true),
+                HOTKEY_CLIP => show(Mode::Clipboard, true),
                 HOTKEY_SWITCH => show(Mode::Windows, true),
                 _ => {}
             }
@@ -239,8 +251,8 @@ unsafe extern "system" fn proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> 
         WM_APP_HOTKEYS => {
             take_pending();
             let (a, b) = (unpack(wp.0), unpack(lp.0 as usize));
-            let (sa, sb) = with_state(|s| s.hotkeys.clone()).unwrap_or_default();
-            register_hotkeys(hwnd, a, b, &sa, &sb);
+            let (sa, sb, sc) = with_state(|s| s.hotkeys.clone()).unwrap_or_default();
+            register_hotkeys(hwnd, a, b, &sa, &sb, &sc);
             update_tray_tip(hwnd, &sa);
             LRESULT(0)
         }
@@ -265,21 +277,22 @@ unsafe extern "system" fn proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> 
 }
 
 /// Tells the shell thread about changed settings.
-pub fn update_settings(hotkey: &str, switcher: &str, explorer_scope: bool) {
+pub fn update_settings(hotkey: &str, switcher: &str, clipboard: &str, explorer_scope: bool) {
     unsafe {
         let Ok(hwnd) = FindWindowW(CLASS, PCWSTR::null()) else { return };
         // STATE lives on the shell thread, so the strings travel through PENDING.
-        *PENDING.lock().unwrap() = Some((hotkey.to_string(), switcher.to_string(), explorer_scope));
+        *PENDING.lock().unwrap() = Some((hotkey.to_string(), switcher.to_string(), clipboard.to_string(), explorer_scope));
         let _ = PostMessageW(Some(hwnd), WM_APP_HOTKEYS, WPARAM(pack(parse_hotkey(hotkey))), LPARAM(pack(parse_hotkey(switcher)) as isize));
     }
 }
 
-static PENDING: std::sync::Mutex<Option<(String, String, bool)>> = std::sync::Mutex::new(None);
+type PendingSettings = (String, String, String, bool);
+static PENDING: std::sync::Mutex<Option<PendingSettings>> = std::sync::Mutex::new(None);
 
 fn take_pending() {
-    if let Some((a, b, scope)) = PENDING.lock().unwrap().take() {
+    if let Some((a, b, c, scope)) = PENDING.lock().unwrap().take() {
         with_state(|s| {
-            s.hotkeys = (a, b);
+            s.hotkeys = (a, b, c);
             s.explorer_scope = scope;
         });
     }
@@ -300,7 +313,7 @@ fn show(mode: Mode, toggle: bool) {
         let wins = wins::list();
         with_state(|s| {
             s.last_mode = mode;
-            (s.send)(Event::Show { scope, wins, mode });
+            (s.send)(Event::Show { prev, scope, wins, mode });
         });
         if !already_up {
             place(ui, fg);

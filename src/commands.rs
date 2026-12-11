@@ -27,6 +27,8 @@ pub enum AppCmd {
     Quit,
     ToggleStartup,
     RestartEverything,
+    Clipboard,
+    Shelf,
     ClearHistory,
     PickColor,
     Snip,
@@ -133,6 +135,8 @@ pub const COMMANDS: &[Command] = &[
     cmd("recyclebin", "Recycle Bin", "trash deleted", '\u{E74D}', Open("shell:RecycleBinFolder")),
     cmd("thispc", "This PC", "my computer drives", '\u{E7F8}', Open("shell:MyComputerFolder")),
     // SlothSearch
+    cmd("sloth-clip", "Clipboard history", "paste snippets", '\u{E8C8}', App(AppCmd::Clipboard)),
+    cmd("sloth-shelf", "File shelf", "collection selected zip move rename", '\u{E8B7}', App(AppCmd::Shelf)),
     cmd("sloth-settings", "SlothSearch settings", "slothsearch sloth config hotkey preferences", '\u{E713}', App(AppCmd::Settings)),
     cmd("sloth-reload", "Reload SlothSearch index", "slothsearch refresh rescan apps projects", '\u{E72C}', App(AppCmd::Reload)),
     cmd("sloth-startup", "Start SlothSearch at login", "slothsearch startup autostart", '\u{E7B5}', App(AppCmd::ToggleStartup)),

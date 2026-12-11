@@ -384,7 +384,11 @@ impl Engine {
     }
 
     pub fn searches(&self, q: &str, scope: Option<&Scope>, filter: Option<&Filter>) -> Vec<Search> {
-        let q = for_everything(q);
+        if scope.is_none() && filter.is_none() && crate::quick::provider(q, &self.cfg.tools).is_some() {
+            return vec![];
+        }
+        let phrase = filter.is_none().then(|| crate::quick::natural(q)).flatten();
+        let q = phrase.unwrap_or_else(|| for_everything(q));
         let q = q.as_str();
         // Sent in place of the words as typed, so "whats new" also finds "What's New".
         let loose = with_apostrophes(q).unwrap_or_else(|| q.to_string());
@@ -654,6 +658,48 @@ impl Engine {
 
     // -----------------------------------------------------------------------------------
 
+    fn shortcuts(&mut self, q: &str) -> Vec<Item> {
+        let mut out = Vec::new();
+        let alias = self.cfg.tools.aliases.iter().find(|(k, _)| k.eq_ignore_ascii_case(q)).map(|(_, v)| v.clone());
+        let pins = std::mem::take(&mut self.favorites.items);
+        for f in &pins {
+            if f.target.path().is_some_and(|p| self.missing.contains(p)) {
+                continue;
+            }
+            let exact = alias.as_ref().is_some_and(|s| f.title.eq_ignore_ascii_case(s));
+            let score = if exact { 110. } else { self.score_text(q, &f.title).map_or(0., |m| m.0) };
+            if score < 55. {
+                continue;
+            }
+            let mut row = Item::new(f.kind, &f.title, &f.subtitle, icon_for(&f.target), f.target.clone());
+            row.score = score;
+            out.push(row);
+        }
+        self.favorites.items = pins;
+        if let Some(alias) = alias
+            && !out.iter().any(|i| i.score == 110.)
+        {
+            let row = if let Some(c) = crate::commands::find(&alias) {
+                Some(command_item(c))
+            } else if let Some(p) = self.projects.iter().find(|p| p.name.eq_ignore_ascii_case(&alias) || p.path.eq_ignore_ascii_case(&alias)) {
+                Some(project_item(p))
+            } else if crate::quick::web(&alias) {
+                Some(Item::new(Kind::Url, q, &alias, Icon::Glyph(glyph::LINK), Target::Url { url: alias.clone() }))
+            } else if std::path::Path::new(&alias).is_absolute() {
+                Some(Item::new(Kind::Folder, q, &alias, Icon::Glyph(glyph::FOLDER), Target::Path { path: alias.clone(), folder: true }))
+            } else {
+                self.apps.iter().find(|a| a.name.eq_ignore_ascii_case(&alias)).map(app_item)
+            };
+            if let Some(mut item) = row {
+                item.score = 110.;
+                out.push(item);
+            }
+        }
+        sort_desc(&mut out);
+        out.truncate(5);
+        out
+    }
+
     /// The empty search box: your favorites, then the last five things you opened.
     pub fn home_sections(&self) -> Vec<Section> {
         let still_there = |t: &Target| match t {
@@ -790,6 +836,13 @@ impl Engine {
 
     pub fn sections(&mut self, q: &str, scope: Option<&Scope>, filter: Option<&Filter>, files: &[Result<Results, Error>]) -> Vec<Section> {
         let q = q.trim();
+        if scope.is_none()
+            && filter.is_none()
+            && let Some(item) = crate::quick::provider(q, &self.cfg.tools)
+        {
+            return vec![Section { title: "Search provider".into(), items: vec![item] }];
+        }
+        let phrase = filter.is_none().then(|| crate::quick::natural(q)).flatten();
         let (local_excl, _) = self.exclusions(q, scope);
         let mut hits = merge_hits(files);
         hits.retain(|h| {
@@ -806,6 +859,9 @@ impl Engine {
                 })
         });
 
+        if let Some(term) = phrase {
+            return self.file_sections(&term, scope, &hits, format!("{q} · newest first"), "", files);
+        }
         if let Some(f) = filter {
             return self.filtered_sections(q, scope, f, &hits, files);
         }
@@ -914,6 +970,18 @@ impl Engine {
         self.push_everything_more(&mut out, q, files, None);
         out.extend(link);
 
+        if !raw {
+            let pins = self.shortcuts(q);
+            if !pins.is_empty() {
+                let keys: std::collections::HashSet<_> = pins.iter().filter_map(Item::key).collect();
+                for section in &mut out {
+                    section.items.retain(|it| it.key().is_none_or(|k| !keys.contains(&k)));
+                }
+                out.retain(|s| !s.items.is_empty());
+                let pos = usize::from(pins[0].score < 99.0 && !out.is_empty());
+                out.insert(pos, Section { title: "Favorites & aliases".into(), items: pins });
+            }
+        }
         let engine = engine_name(&self.cfg.web_search);
         let web = Item::new(
             Kind::Web,
@@ -957,7 +1025,7 @@ fn wild_contains(hay: &str, pat: &str) -> bool {
         let Some((first, rest)) = pieces.split_first() else { return true };
         if anchored {
             // The previous `*` may swallow characters up to the next backslash.
-            let limit = hay.find('\\').map_or(hay.len(), |i| i);
+            let limit = hay.find('\\').unwrap_or(hay.len());
             let mut at = 0;
             while let Some(i) = hay[at..].find(first) {
                 let pos = at + i;
@@ -1082,6 +1150,27 @@ mod tests {
 
     fn engine() -> Engine {
         Engine::new(Config::default(), History::default())
+    }
+
+    #[test]
+    fn shortcuts_and_filter_phrases() {
+        let mut e = engine();
+        let target = Target::Url { url: "https://example.com/".into() };
+        e.favorites.items.push(crate::favorites::Favorite {
+            kind: Kind::Url,
+            title: "Team board".into(),
+            subtitle: "Pinned".into(),
+            target: target.clone(),
+        });
+        e.cfg.tools.aliases.insert("tb".into(), "Team board".into());
+        e.cfg.tools.aliases.insert("dl".into(), "downloads".into());
+        for q in ["team board", "tb"] {
+            assert_eq!(e.sections(q, None, None, &[])[0].items[0].target, target);
+        }
+        assert!(matches!(&e.sections("dl",None,None,&[])[0].items[0].target,Target::Command{id} if id=="downloads"));
+        assert!(e.searches("gh rust", None, None).is_empty());
+        assert!(e.searches("files over 5gb", None, None)[0].text.contains("file: size:>5gb"));
+        assert!(e.searches("pdf last week", None, None)[0].text.contains("ext:pdf dm:lastweek"));
     }
 
     #[test]

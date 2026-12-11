@@ -1,6 +1,7 @@
 //! Drawing and input for the launcher window.
 
 use super::*;
+use crate::model::Tool as Task;
 
 /// A quick tool in the footer bar. Each one also has a shortcut, for the keyboard.
 struct Tool {
@@ -11,6 +12,7 @@ struct Tool {
 }
 
 const TOOLS: &[Tool] = &[
+    Tool { glyph: glyph::FOLDER, label: "File shelf", keys: "Ctrl+B", run: |app| app.enter_tool(Mode::Shelf) },
     Tool { glyph: glyph::SNIP, label: "Snip part of the screen", keys: "Ctrl+Shift+S", run: SlothSearch::start_snip },
     Tool { glyph: glyph::EYEDROPPER, label: "Pick a color from the screen", keys: "Ctrl+Shift+P", run: SlothSearch::start_pick },
 ];
@@ -22,6 +24,7 @@ impl eframe::App for SlothSearch {
 
     fn logic(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
         self.previews.poll();
+        self.expire_clips(ctx);
         let mut icons_changed = false;
         while let Ok(msg) = self.rx.try_recv() {
             icons_changed |= matches!(msg, Msg::Icon(..));
@@ -40,6 +43,7 @@ impl eframe::App for SlothSearch {
         }
         if self.visible {
             self.sync_query();
+            self.settled_search(ctx);
         }
     }
 
@@ -62,7 +66,7 @@ impl eframe::App for SlothSearch {
             );
         }
         let empty = self.query.is_empty();
-        let droppable = self.scope.is_some() || self.mode == Mode::Windows || self.filter.is_some();
+        let droppable = self.scope.is_some() || self.mode != Mode::All || self.filter.is_some();
         let mut taken = Vec::new();
         raw.events.retain(|e| {
             let Event::Key { key, pressed, modifiers: m, repeat, .. } = e else { return true };
@@ -167,6 +171,7 @@ impl eframe::App for SlothSearch {
                 self.keys.clear();
                 self.keys_next.clear();
                 shell::hide(self.hwnd);
+                self.after_tools_hide();
                 if let Some(which) = self.overlay_start.take() {
                     self.spawn_overlay(which);
                 }
@@ -373,6 +378,8 @@ impl SlothSearch {
                         self.query.clear();
                         self.sync_query();
                         self.focus_input = true;
+                    } else if matches!(self.mode, Mode::Clipboard | Mode::Shelf) {
+                        self.enter_tool(Mode::All);
                     } else if !self.marked.is_empty() {
                         self.marked.clear();
                         self.armed = None;
@@ -387,6 +394,9 @@ impl SlothSearch {
                 }
                 KeyCmd::ToggleMark => {
                     self.toggle_mark(self.selected);
+                    if self.mode == Mode::Shelf {
+                        self.rebuild();
+                    }
                     self.armed = None;
                 }
                 KeyCmd::ToggleActions if self.selected_item().is_some() => {
@@ -414,6 +424,13 @@ impl SlothSearch {
                     open_settings();
                     self.begin_hide();
                 }
+                KeyCmd::Combo(c)
+                    if c == "Ctrl+B"
+                        && self.marked.is_empty()
+                        && self.selected_item().is_some_and(|i| matches!(i.target, Target::Project { .. } | Target::Path { .. })) =>
+                {
+                    self.combo(&c)
+                }
                 KeyCmd::Combo(c) => match TOOLS.iter().find(|t| t.keys == c) {
                     Some(t) => (t.run)(self),
                     None => self.combo(&c),
@@ -428,6 +445,30 @@ impl SlothSearch {
 
     fn actions_for(&self, item: &Item) -> Vec<launch::Action> {
         let mut v = launch::actions(item, self.scope.as_ref());
+        if self.extra.origin.is_dialog() && matches!(item.target, Target::Project { .. } | Target::Path { .. }) {
+            v[0] = launch::Action { act: Act::FillDialog, label: "Fill file dialog".into(), keys: "Enter", glyph: glyph::RETURN };
+        }
+        if matches!(item.target, Target::Project { .. } | Target::Path { folder: true, .. }) {
+            v.push(launch::Action { act: Act::SearchInside, label: "Search contents here".into(), keys: "Ctrl+F", glyph: glyph::SEARCH });
+            v.push(launch::Action { act: Act::Resume, label: "Resume workspace".into(), keys: "Ctrl+Shift+R", glyph: glyph::CODE });
+        }
+        if matches!(item.target, Target::Path { .. } | Target::Project { .. }) {
+            v.push(launch::Action { act: Act::Shelf, label: "Add to file shelf".into(), keys: "Ctrl+B", glyph: glyph::FOLDER });
+        }
+        if let Target::Tool(Task::Clip(id, crate::clipboard::Verb::Paste)) = item.target
+            && let Some(entry) = self.extra.clips.get(id)
+        {
+            v.push(launch::Action { act: Act::CopyClip, label: "Copy without pasting".into(), keys: "Ctrl+Shift+C", glyph: glyph::COPY });
+            if self.engine.cfg.tools.clipboard_history {
+                v.push(launch::Action {
+                    act: Act::PinClip,
+                    label: if entry.pinned { "Unpin" } else { "Pin for this session" }.into(),
+                    keys: "Ctrl+D",
+                    glyph: glyph::STAR,
+                });
+            }
+            v.push(launch::Action { act: Act::DropClip, label: "Forget clipboard item".into(), keys: "Ctrl+Delete", glyph: glyph::DELETE });
+        }
         if !self.engine.history.has(item) {
             v.retain(|a| a.act != Act::Forget);
         }
@@ -437,7 +478,7 @@ impl SlothSearch {
             v.insert(at, launch::Action { act: Act::OpenNote, label: "Open project note".into(), keys: "Ctrl+O", glyph: glyph::NOTE });
         }
         let n = self.marked.len();
-        if n > 0 {
+        if n > 0 && row_path(item).is_some() {
             for a in v.iter_mut() {
                 match a.act {
                     Act::CopyFile => a.label = format!("Copy the {n} selected"),
@@ -464,6 +505,9 @@ impl SlothSearch {
 
     /// Ctrl+Tab: everything -> apps -> files -> folders -> PDFs -> ... -> everything.
     fn cycle_filter(&mut self, d: i32) {
+        if matches!(self.mode, Mode::Clipboard | Mode::Shelf) || self.content_query().is_some() {
+            self.query.clear();
+        }
         self.mode = Mode::All;
         let n = filters::CYCLE.len() as i32 + 1;
         let cur = self.effective().0.and_then(|f| filters::CYCLE.iter().position(|k| *k == f.key)).map_or(0, |i| i as i32 + 1);
@@ -478,6 +522,9 @@ impl SlothSearch {
 
     /// From the filter menu: 0 is "All types", then `filters::all()` in order.
     fn pick_filter(&mut self, i: usize) {
+        if matches!(self.mode, Mode::Clipboard | Mode::Shelf) || self.content_query().is_some() {
+            self.query.clear();
+        }
         self.mode = Mode::All;
         self.filter = if i == 0 { None } else { filters::all().get(i - 1).and_then(|(k, _, _)| filters::lookup(k)) };
         if self.query.to_lowercase().contains("type:") {
@@ -545,6 +592,8 @@ impl SlothSearch {
 
         // Scope chip: "roost" when opened over that Explorer folder, "Windows" in switcher mode.
         let chip = match (&self.scope, self.mode) {
+            (_, Mode::Clipboard) => Some((glyph::COPY, "Clipboard".into())),
+            (_, Mode::Shelf) => Some((glyph::FOLDER, format!("Shelf · {}", self.marked.len()))),
             (_, Mode::Windows) => Some((glyph::WINDOW, "Windows".to_string())),
             (Some(s), _) => Some((glyph::FOLDER, crate::util::file_name(&s.path).to_string())),
             _ => None,
@@ -598,10 +647,12 @@ impl SlothSearch {
 
         let hint = match (&self.renaming, &self.scope, self.mode) {
             (Some(_), _, _) => "New name",
+            (_, _, Mode::Clipboard) => "Search clipboard",
+            (_, _, Mode::Shelf) => "Type a prefix for batch rename",
             (_, _, Mode::Windows) => "Switch to a window",
             (_, Some(_), _) => "Search this folder",
             _ if filter.is_some() => "Search, or leave empty for the newest",
-            _ => "Search apps, files, windows and more",
+            _ => "Search apps, files, or /contents",
         };
         let spinner_w = 30.0;
         let edit_rect = Rect::from_min_max(pos2(x, rect.top() + 8.0), pos2(button.left() - spinner_w, rect.bottom() - 8.0));
@@ -750,9 +801,15 @@ impl SlothSearch {
             self.action_wheel = 0.0;
         } else if let Some(i) = clicked {
             self.menu = None;
-            self.armed = None;
+            if i != self.selected || !matches!(self.sections[self.flat[i].0].items[self.flat[i].1].target, Target::Tool(_)) {
+                self.armed = None;
+            }
             if mods.ctrl {
                 self.toggle_mark(i);
+                if self.mode == Mode::Shelf {
+                    self.rebuild();
+                    return;
+                }
                 self.anchor = Some(i);
             } else if mods.shift {
                 let from = *self.anchor.get_or_insert(i);
@@ -916,7 +973,12 @@ impl SlothSearch {
         };
         let src = match &card {
             Some(c) => Some(c.clone().map(Source::Card)),
-            None if !self.user_moved && self.implicit_web(&item) => None,
+            None if !self.user_moved
+                && (self.implicit_web(&item)
+                    || matches!(&item.target, Target::Url{url} if !self.query.trim().is_empty() && crate::search::as_url(&self.query,&self.engine.cfg.link_domains).as_ref()!=Some(url))) =>
+            {
+                None
+            }
             None => Self::web_source(&item).map(Some),
         };
         let preparing_page = !self.web.broken && matches!(src, Some(Some(Source::Markdown(..) | Source::Card(_))));
@@ -974,7 +1036,35 @@ impl SlothSearch {
         // The picture: a calculator answer, a text excerpt, a thumbnail, or a big icon.
         let path = item.target.path().map(str::to_string);
         let ext = path.as_deref().map(extension).unwrap_or_default();
+        let mut snippet = None;
+        match &item.target {
+            Target::Tool(Task::Match { excerpt, .. }) => snippet = Some(excerpt.clone()),
+            Target::Tool(Task::Clip(id, _)) => {
+                if let Some(entry) = self.extra.clips.get(*id) {
+                    if let crate::clipboard::Data::Image(img) = &entry.data {
+                        if self.extra.image.as_ref().is_none_or(|(i, _)| i != id) {
+                            let thumb = image::imageops::thumbnail(img.as_ref(), 640, 520);
+                            let color = egui::ColorImage::from_rgba_unmultiplied([thumb.width() as usize, thumb.height() as usize], thumb.as_raw());
+                            self.extra.image = Some((*id, ui.ctx().load_texture("clipboard", color, egui::TextureOptions::LINEAR)));
+                        }
+                        if let Some((_, tex)) = &self.extra.image {
+                            let ratio = (rect.width() / img.width() as f32).min(270. / img.height() as f32);
+                            let r = Rect::from_center_size(pos2(cx, y + 140.), vec2(img.width() as f32, img.height() as f32) * ratio);
+                            p.image(tex.id(), r, Rect::from_min_max(Pos2::ZERO, pos2(1., 1.)), Color32::WHITE);
+                            p.text(pos2(cx, y + 304.), Align2::CENTER_CENTER, entry.data.description(), regular(14.), pal.dim);
+                        }
+                        return;
+                    } else {
+                        snippet = Some(entry.data.description());
+                    }
+                }
+            }
+            Target::Tool(Task::Shelf(_)) => snippet = Some(self.marked.join("\n")),
+            _ => {}
+        }
+        let lines: Option<Vec<String>> = snippet.map(|s| s.lines().take(11).map(|l| l.chars().take(160).collect()).collect());
         let text_lines = match (&item.target, &path) {
+            (Target::Tool(_), _) => lines.as_ref(),
             (Target::Path { folder: false, .. }, Some(pth)) if !preparing_page && is_texty(&ext) && item.size.unwrap_or(0) < 50_000_000 => {
                 match self.previews.get(preview::Request::Text(pth.clone(), item.modified)) {
                     Some(preview::Content::Lines(lines)) => Some(lines),
@@ -1098,6 +1188,9 @@ impl SlothSearch {
                     }
                 }
             }
+            Target::Tool(Task::Match { path, .. }) => rows.push(("Where", tilde(path))),
+            Target::Tool(Task::Provider(url)) => rows.push(("Opens", url.clone())),
+            Target::Tool(_) => {}
             Target::Url { url } => rows.push(("Opens", url.trim_start_matches("everything:").to_string())),
             Target::Web { .. } => rows.push(("Opens", "your default browser".into())),
             Target::Complete { query } => rows.push(("Search", query.trim().to_string())),
@@ -1206,15 +1299,17 @@ impl SlothSearch {
             let paths: Vec<String> = paths.split('|').map(String::from).collect();
             (glyph::DELETE, format!("Press Ctrl+Delete again to move {} to the Recycle Bin", super::count_or_name(&paths)), pal.warn)
         } else if let Some((id, _)) = &self.armed {
-            let name = commands::find(id).map_or("do that", |c| c.name);
+            let name = id.strip_prefix("tool:").unwrap_or_else(|| commands::find(id).map_or("do that", |c| c.name));
             (glyph::WARNING, format!("Press Enter again to {}", name.to_lowercase()), pal.warn)
+        } else if self.mode == Mode::Clipboard {
+            (glyph::COPY, "Enter pastes plain text, files or images · Esc returns".into(), pal.dim)
+        } else if self.mode == Mode::Shelf {
+            (glyph::FOLDER, "Ctrl+Space removes a file · Esc returns".into(), pal.dim)
+        } else if self.extra.origin.is_dialog() {
+            (glyph::FOLDER, "Enter fills the original file dialog".into(), pal.accent_text)
         } else if !self.marked.is_empty() {
             let n = self.marked.len();
-            (
-                glyph::CHECK,
-                format!("{n} selected \u{00B7} drag them out, Ctrl+Shift+F copies, Ctrl+Delete recycles \u{00B7} Esc clears"),
-                pal.accent_text,
-            )
+            (glyph::CHECK, format!("{n} selected \u{00B7} Ctrl+B shelf, Ctrl+Shift+F copy \u{00B7} Esc clears"), pal.accent_text)
         } else if let Some(w) = self
             .engine
             .favorites
@@ -1265,7 +1360,11 @@ impl SlothSearch {
             x -= 14.0;
             p.vline(x, (cy - 8.0)..=(cy + 8.0), Stroke::new(1.0, pal.divider));
             x -= 12.0;
-            let primary = launch::primary_label(item, self.scope.as_ref());
+            let primary = if self.extra.origin.is_dialog() && matches!(item.target, Target::Path { .. } | Target::Project { .. }) {
+                "Fill dialog".into()
+            } else {
+                launch::primary_label(item, self.scope.as_ref())
+            };
             x = keycaps(&p, pal, x, cy, &["\u{21B5}"]);
             let g = p.layout_no_wrap(primary, semibold(12.0), pal.text);
             x -= g.size().x + 8.0;
@@ -1704,6 +1803,38 @@ mod tests {
             held.remove(&key);
             assert!(accept_press(&mut held, key, false, &cmd));
         }
+    }
+
+    #[test]
+    fn auxiliary_modes_never_send_text_to_file_or_web_search() {
+        let ctx = egui::Context::default();
+        let (tx, rx) = channel();
+        let mut app = SlothSearch::init(ctx.clone(), 0, (config::Config::default(), None), channel(), tx);
+        app.engine.cfg.tools.clipboard_history = true;
+        app.extra.clips.add(crate::clipboard::Data::Text("example clipboard".into()), &app.engine.cfg.tools);
+        app.enter_tool(Mode::Clipboard);
+        app.query = "example".into();
+        app.sync_query();
+        let clip = app.selected_item().unwrap().clone();
+        assert!(matches!(clip.target, Target::Tool(Task::Clip(_, crate::clipboard::Verb::Paste))));
+        app.combo("Ctrl+D");
+        assert!(app.extra.clips.get(1).unwrap().pinned);
+        app.combo("Ctrl+Delete");
+        assert!(app.extra.clips.get(1).is_none());
+        app.marked.push(r"C:\Docs\a.pdf".into());
+        app.enter_tool(Mode::Shelf);
+        app.query = "prefix".into();
+        app.sync_query();
+        app.selected = app.flat.len() - 1;
+        app.keys.push(KeyCmd::ToggleMark);
+        app.handle_keys(&ctx);
+        assert!(app.marked.is_empty());
+        assert!(rx.try_recv().is_err());
+        app.mode = Mode::All;
+        app.query = "/".into();
+        app.sync_query();
+        assert!(matches!(app.selected_item().unwrap().target, Target::Tool(Task::Info)));
+        assert!(rx.try_recv().is_err());
     }
 
     #[test]

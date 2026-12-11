@@ -1,8 +1,5 @@
-//! The window a picture opens in after the snip, like the Snipping Tool's: the snip
-//! (already on the clipboard) under a toolbar with Save as and Copy. Save as asks where
-//! the PNG goes, starting in Screenshots the first time and where the last one went after
-//! that; saving closes the window, and so do Esc and the close box.
-
+//! Snip editor. Only export the current, flattened bitmap on an explicit action.
+use super::markup::{self, Mark};
 use std::cell::RefCell;
 use std::path::{Path, PathBuf};
 
@@ -27,11 +24,11 @@ const WM_MOUSELEAVE: u32 = 0x02A3;
 const STYLE: WINDOW_STYLE = WS_OVERLAPPEDWINDOW;
 
 // Sizes in DIPs.
-const BAR_H: f32 = 52.0;
+const BAR_H: f32 = 74.0;
 const PAD: f32 = 12.0;
 const MARGIN: f32 = 16.0;
 /// The smallest client area: room for the buttons and a short status.
-const MIN_W: f32 = 440.0;
+const MIN_W: f32 = 560.0;
 const MIN_H: f32 = 220.0;
 
 const CANVAS: [u8; 3] = [24, 24, 27];
@@ -43,16 +40,88 @@ const ERROR_TEXT: [u8; 3] = [255, 153, 164];
 enum Btn {
     Save,
     Copy,
+    Edit,
+    Text,
+    Pin,
 }
 
-const BUTTONS: [(Btn, char, &str); 2] = [(Btn::Save, '\u{E74E}', "Save as\u{2026}"), (Btn::Copy, '\u{E8C8}', "Copy")];
+fn choose_mode(hwnd: HWND) {
+    unsafe {
+        let Ok(menu) = CreatePopupMenu() else {
+            return;
+        };
+        let modes = [Mark::Drag, Mark::Arrow, Mark::Box, Mark::Highlight, Mark::Redact];
+        let current = get(|p| p.mode).unwrap_or_default();
+        for (i, m) in modes.iter().enumerate() {
+            let flags = if *m == current { MF_STRING | MF_CHECKED } else { MF_STRING };
+            let _ = AppendMenuW(menu, flags, i + 1, &HSTRING::from(m.name()));
+        }
+        let mut pt = POINT::default();
+        let _ = GetCursorPos(&mut pt);
+        let result = TrackPopupMenu(menu, TPM_RETURNCMD | TPM_RIGHTBUTTON, pt.x, pt.y, Some(0), hwnd, None);
+        let _ = DestroyMenu(menu);
+        if let Some(mode) = modes.get((result.0 as usize).wrapping_sub(1)) {
+            get(|p| p.mode = *mode);
+            set_status(hwnd, &format!("{} · Drag on the image", mode.name()), false);
+        }
+    }
+}
+
+fn apply_mark(p: &mut Preview, client: &RECT, a: POINT, b: POINT) {
+    if p.mode == Mark::Drag || a == b {
+        return;
+    }
+    let r = image_rect(p, client);
+    if r.right <= r.left || r.bottom <= r.top {
+        return;
+    }
+    let img = &mut p.shot.img;
+    let (w, h) = (img.w, img.h);
+    let map = |pt: POINT| (((pt.x - r.left) * w / (r.right - r.left)).clamp(0, w - 1), ((pt.y - r.top) * h / (r.bottom - r.top)).clamp(0, h - 1));
+    let (a, b) = (map(a), map(b));
+    unsafe {
+        let _ = GdiFlush();
+    }
+    markup::draw(img.pixels_mut(), w, h, p.mode, a, b);
+    p.status = (format!("{} · Edited. Copy or save to export", p.mode.name()), false);
+}
+
+fn drag_png(hwnd: HWND) {
+    use std::io::Write;
+    let Some(Ok((png, _))) = get(|p| p.shot.encoded()) else {
+        return;
+    };
+    let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap_or_default().as_nanos();
+    let path = std::env::temp_dir().join(format!("SlothSearch-{now}.png"));
+    let Ok(mut file) = std::fs::File::create_new(&path) else { return set_status(hwnd, "Couldn’t create temporary image", true) };
+    get(|p| p.exports.push(path.clone()));
+    if file.write_all(&png).is_err() {
+        return set_status(hwnd, "Couldn’t write temporary image", true);
+    }
+    drop(file);
+    let ok = crate::launch::drag_files(hwnd.0 as isize, &[path.display().to_string()]);
+    set_status(hwnd, if ok { "Dropped · Keep this window open until the upload finishes" } else { "Drop cancelled" }, false);
+}
+
+const BUTTONS: [(Btn, char, &str); 5] = [
+    (Btn::Save, '\u{E74E}', "Save as…"),
+    (Btn::Copy, '\u{E8C8}', "Copy"),
+    (Btn::Edit, '\u{E70F}', "Markup"),
+    (Btn::Text, '\u{E8D2}', "Copy text"),
+    (Btn::Pin, '\u{E718}', "Pin"),
+];
 
 struct Preview {
     shot: Shot,
     accent: [u8; 3],
     /// The window's DPI scale.
     s: f32,
-    buttons: [RECT; 2],
+    buttons: [RECT; 5],
+    mode: Mark,
+    pinned: bool,
+    start: Option<POINT>,
+    end: POINT,
+    exports: Vec<PathBuf>,
     hot: Option<usize>,
     /// The button the left button went down on.
     pressed: Option<usize>,
@@ -68,8 +137,7 @@ thread_local! {
 }
 
 /// Shows the snip and runs its window on this thread until it's saved or closed.
-/// `copied` says whether the clipboard took it.
-pub fn show(shot: Shot, copied: bool) {
+pub fn show(shot: Shot) {
     let (dpi, work) = monitor_at(&shot.at);
     let s = dpi as f32 / 96.0;
     let px = |v: f32| (v * s).round() as i32;
@@ -87,12 +155,17 @@ pub fn show(shot: Shot, copied: bool) {
     let (x, y) = (work.left + (sw - w) / 2, work.top + (sh - h) / 2);
 
     let a = crate::theme::palette(true).accent;
-    let status = if copied { ("Copied to clipboard".into(), false) } else { ("The clipboard was busy \u{2014} press Copy".into(), true) };
+    let status = ("Drag the image to attach it · Choose Markup to edit before copying".into(), false);
     let mut p = Preview {
         shot,
         accent: [a.r(), a.g(), a.b()],
         s,
-        buttons: [RECT::default(); 2],
+        buttons: [RECT::default(); 5],
+        mode: Mark::Drag,
+        pinned: false,
+        start: None,
+        end: POINT::default(),
+        exports: Vec::new(),
         hot: None,
         pressed: None,
         tracking: false,
@@ -169,7 +242,7 @@ impl Preview {
                 let _ = GetTextExtentPoint32W(dc, &wide, &mut size);
                 // 12 padding, 16 icon, 8 gap, the label, 14 padding.
                 let w = px(50.0) + size.cx;
-                self.buttons[i] = RECT { left: x, top: px(10.0), right: x + w, bottom: px(BAR_H - 10.0) };
+                self.buttons[i] = RECT { left: x, top: px(10.0), right: x + w, bottom: px(42.) };
                 x += w + px(8.0);
             }
             SelectObject(dc, old);
@@ -189,6 +262,39 @@ fn get<T>(f: impl FnOnce(&mut Preview) -> T) -> Option<T> {
 fn act(hwnd: HWND, b: Btn) {
     match b {
         Btn::Save => save(hwnd),
+        Btn::Edit => choose_mode(hwnd),
+        Btn::Text => {
+            let Some((mut rgba, w, h)) = get(|p| (p.shot.img.pixels().to_vec(), p.shot.img.w, p.shot.img.h)) else {
+                return;
+            };
+            for px in rgba.as_chunks_mut::<4>().0 {
+                px.swap(0, 2);
+                px[3] = 255;
+            }
+            set_status(hwnd, "Reading text…", false);
+            unsafe {
+                let _ = UpdateWindow(hwnd);
+            }
+            let worker = std::thread::spawn(move || crate::clipboard::ocr(rgba, w as u32, h as u32));
+            match worker.join().unwrap_or_else(|_| Err("OCR failed".into())) {
+                Ok(text) => {
+                    let ok = crate::launch::copy_text(&text);
+                    set_status(hwnd, if ok { "Text copied" } else { "Clipboard busy" }, !ok);
+                }
+                Err(e) => set_status(hwnd, &e, true),
+            }
+        }
+        Btn::Pin => {
+            let pinned = get(|p| !p.pinned).unwrap_or(false);
+            if unsafe {
+                SetWindowPos(hwnd, Some(if pinned { HWND_TOPMOST } else { HWND_NOTOPMOST }), 0, 0, 0, 0, SWP_NOSIZE | SWP_NOMOVE | SWP_NOACTIVATE)
+            }
+            .is_ok()
+            {
+                get(|p| p.pinned = pinned);
+                set_status(hwnd, if pinned { "Pinned above other windows" } else { "Unpinned" }, false);
+            }
+        }
         Btn::Copy => {
             let ok = get(|p| p.shot.copy()).unwrap_or(false);
             set_status(hwnd, if ok { "Copied to clipboard" } else { "The clipboard is busy \u{2014} try again" }, !ok);
@@ -201,7 +307,7 @@ fn act(hwnd: HWND, b: Btn) {
 fn save(hwnd: HWND) {
     let Some(suggested) = get(|p| p.shot.suggested.clone()) else { return };
     match ask_where(hwnd, &suggested) {
-        Ok(Some(path)) => match get(|p| std::fs::write(&path, &p.shot.png)) {
+        Ok(Some(path)) => match get(|p| p.shot.encoded().and_then(|(png, _)| std::fs::write(&path, png).map_err(|e| e.to_string()))) {
             Some(Ok(())) => unsafe {
                 let _ = DestroyWindow(hwnd);
             },
@@ -301,6 +407,17 @@ unsafe extern "system" fn proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> 
             }
             WM_MOUSEMOVE => {
                 let pt = point(lp);
+                if let Some((start, mode)) = get(|p| p.start.map(|start| (start, p.mode))).flatten() {
+                    get(|p| p.end = pt);
+                    if mode == Mark::Drag && ((pt.x - start.x).abs() > 5 || (pt.y - start.y).abs() > 5) {
+                        get(|p| p.start = None);
+                        let _ = ReleaseCapture();
+                        drag_png(hwnd);
+                    } else if mode != Mark::Drag {
+                        let _ = InvalidateRect(Some(hwnd), None, false);
+                    }
+                    return LRESULT(0);
+                }
                 let (changed, track) = get(|p| {
                     let hot = p.buttons.iter().position(|r| contains(r, pt));
                     let track = !p.tracking;
@@ -327,6 +444,16 @@ unsafe extern "system" fn proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> 
             }
             WM_LBUTTONDOWN => {
                 let pt = point(lp);
+                let mut client = RECT::default();
+                let _ = GetClientRect(hwnd, &mut client);
+                if get(|p| contains(&image_rect(p, &client), pt)).unwrap_or(false) {
+                    get(|p| {
+                        p.start = Some(pt);
+                        p.end = pt;
+                    });
+                    SetCapture(hwnd);
+                    return LRESULT(0);
+                }
                 let on_button = get(|p| {
                     p.pressed = p.buttons.iter().position(|r| contains(r, pt));
                     p.pressed.is_some()
@@ -337,8 +464,21 @@ unsafe extern "system" fn proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> 
                 }
                 LRESULT(0)
             }
+            WM_CAPTURECHANGED => {
+                get(|p| p.start = None);
+                let _ = InvalidateRect(Some(hwnd), None, false);
+                LRESULT(0)
+            }
             WM_LBUTTONUP => {
+                let start = get(|p| p.start.take()).flatten();
                 let _ = ReleaseCapture();
+                if let Some(start) = start {
+                    let mut client = RECT::default();
+                    let _ = GetClientRect(hwnd, &mut client);
+                    get(|p| apply_mark(p, &client, start, point(lp)));
+                    let _ = InvalidateRect(Some(hwnd), None, false);
+                    return LRESULT(0);
+                }
                 let pt = point(lp);
                 // A click is a press and a release on the same button.
                 let clicked = get(|p| p.pressed.take().filter(|&i| contains(&p.buttons[i], pt)).map(|i| BUTTONS[i].0)).flatten();
@@ -363,7 +503,12 @@ unsafe extern "system" fn proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> 
                 LRESULT(0)
             }
             WM_DESTROY => {
-                get(|p| p.open = false);
+                get(|p| {
+                    p.open = false;
+                    for path in p.exports.drain(..) {
+                        let _ = std::fs::remove_file(path);
+                    }
+                });
                 LRESULT(0)
             }
             _ => DefWindowProcW(hwnd, msg, wp, lp),
@@ -396,6 +541,13 @@ fn draw(dc: HDC, rc: &RECT, client: &RECT, p: &Preview) {
         if rc.bottom > bar_h + 1 {
             fill(dc, RECT { top: bar_h + 1, ..*client }, CANVAS);
             draw_image(dc, client, p, bar_h + 1);
+            if let Some(a) = p.start
+                && p.mode != Mark::Drag
+            {
+                let b = p.end;
+                let r = RECT { left: a.x.min(b.x), top: a.y.min(b.y), right: a.x.max(b.x), bottom: a.y.max(b.y) };
+                let _ = DrawFocusRect(dc, &r);
+            }
         }
 
         SetBkMode(dc, TRANSPARENT);
@@ -417,7 +569,8 @@ fn draw(dc: HDC, rc: &RECT, client: &RECT, p: &Preview) {
                     };
                     (back, None, INK_ON_ACCENT)
                 }
-                Btn::Copy => (
+                Btn::Pin if p.pinned => (mix(BG, p.accent, 0.4), Some(p.accent), TEXT),
+                _ => (
                     [if down {
                         39
                     } else if hot {
@@ -436,10 +589,9 @@ fn draw(dc: HDC, rc: &RECT, client: &RECT, p: &Preview) {
             SelectObject(dc, label.into());
             text(dc, name, RECT { left: r.left + px(36.0), ..*r }, DT_LEFT);
         }
-        let after = p.buttons[BUTTONS.len() - 1].right + px(16.0);
-        let status = RECT { left: after, top: 0, right: client.right - px(PAD + 4.0), bottom: bar_h };
+        let status = RECT { left: px(PAD), top: px(44.), right: client.right - px(PAD), bottom: bar_h };
         SetTextColor(dc, colorref(if p.status.1 { ERROR_TEXT } else { DIM_TEXT }));
-        text(dc, &p.status.0, status, DT_RIGHT | DT_END_ELLIPSIS);
+        text(dc, &p.status.0, status, DT_LEFT | DT_END_ELLIPSIS);
         SelectObject(dc, old);
         let _ = DeleteObject(icons.into());
         let _ = DeleteObject(label.into());
@@ -448,16 +600,26 @@ fn draw(dc: HDC, rc: &RECT, client: &RECT, p: &Preview) {
 
 /// The snip centered under the toolbar with a thin edge: full size when it fits, else
 /// scaled down to fit (never up).
-fn draw_image(dc: HDC, client: &RECT, p: &Preview, top: i32) {
+fn image_rect(p: &Preview, client: &RECT) -> RECT {
+    let top = (BAR_H * p.s).round() as i32 + 1;
     let m = (MARGIN * p.s).round() as i32;
     let (aw, ah) = (client.right - 2 * m, client.bottom - top - 2 * m);
     let img = &p.shot.img;
     if aw < 1 || ah < 1 {
-        return;
+        return RECT::default();
     }
     let k = (aw as f32 / img.w as f32).min(ah as f32 / img.h as f32).min(1.0);
     let (w, h) = (((img.w as f32 * k).round() as i32).max(1), ((img.h as f32 * k).round() as i32).max(1));
     let (x, y) = ((client.right - w) / 2, top + (client.bottom - top - h) / 2);
+    RECT { left: x, top: y, right: x + w, bottom: y + h }
+}
+fn draw_image(dc: HDC, client: &RECT, p: &Preview, _top: i32) {
+    let rect = image_rect(p, client);
+    let (x, y, w, h) = (rect.left, rect.top, rect.right - rect.left, rect.bottom - rect.top);
+    if w <= 0 || h <= 0 {
+        return;
+    }
+    let img = &p.shot.img;
     fill(dc, RECT { left: x - 1, top: y - 1, right: x + w + 1, bottom: y + h + 1 }, EDGE);
     unsafe {
         if (w, h) == (img.w, img.h) {

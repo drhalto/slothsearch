@@ -130,8 +130,8 @@ unsafe fn bitmap_pixels(hbmp: HBITMAP) -> Option<Image> {
             return None;
         }
         // BGRA -> RGBA. Bitmaps without an alpha channel come back all-zero alpha.
-        let opaque = px.chunks_exact(4).all(|p| p[3] == 0);
-        for p in px.chunks_exact_mut(4) {
+        let opaque = px.as_chunks::<4>().0.iter().all(|p| p[3] == 0);
+        for p in px.as_chunks_mut::<4>().0 {
             p.swap(0, 2);
             if opaque {
                 p[3] = 255;

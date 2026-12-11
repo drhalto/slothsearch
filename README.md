@@ -32,6 +32,12 @@ Needs Windows 11 (or 10 with WebView2) and Everything 1.4 running.
 | Ctrl+K | All actions for the selected row |
 | Ctrl+E / Ctrl+T / Ctrl+L | Open in VS Code / Terminal / start Claude Code there |
 | Ctrl+O | Open the project note (repos and folders that have one) |
+| Ctrl+F | Search inside the selected project or folder |
+| Ctrl+Shift+R | Resume the selected workspace |
+| Ctrl+Space | Add or remove a file or folder on the shelf |
+| Ctrl+B | Show the shelf, starting with the current file if empty |
+| Alt+Shift+V | Search the clipboard and paste into the previous window |
+| Ctrl+Shift+S | Capture a screenshot or start a recording |
 | Ctrl+Shift+C / Ctrl+Shift+F | Copy path / copy the file itself |
 | Ctrl+Shift+Enter | Run as administrator |
 | Alt+Enter | Properties |
@@ -79,6 +85,66 @@ Needs Windows 11 (or 10 with WebView2) and Everything 1.4 running.
 - Built-in commands: lock, sleep, restart (asks twice), Settings pages, admin tools, folders,
   toggle dark mode, empty the Recycle Bin, restart Everything.
 
+## Search shortcuts
+
+- **Find text in files.** Type `/authentication` to search local Git projects, or press Ctrl+F
+  on a project or folder and type the text. The preview includes surrounding lines. Enter
+  opens VS Code on the match. Install [ripgrep](https://github.com/BurntSushi/ripgrep) so
+  `rg.exe` is on the launcher's PATH. Searches use literal text, respect ignore files, skip
+  files over 2 MB, and show up to 60 matches. Narrow the scope if a search reaches 12 seconds.
+- **Search favorites.** Pin a result with Ctrl+D and rename it with F2 on the home screen.
+  Typing the new name finds the pin, including pinned web pages. Aliases also match favorite
+  names, installed app names, command IDs, projects, absolute folder paths and web addresses.
+- **Use a provider.** Try `gh slothsearch`, `yt rust tutorial`, or `npm react`. The destination
+  opens in your browser when you select the result. Custom providers take an HTTP or HTTPS
+  URL with a `{}` placeholder. A custom key overrides the built-in provider.
+- **Describe a file search.** Try `pdf last week`, `images this month`, `videos over 1gb`,
+  `screenshots yesterday`, `files under 20 mb today`, or `recent downloads`. Dates refer to
+  modification time. These are local rules that translate complete phrases into Everything queries.
+
+## Desktop workflows
+
+**Resume a workspace.** Ctrl+Shift+R on a project or folder opens VS Code, a terminal and the
+project note when available. SlothSearch looks for matching editor and terminal window titles
+first. Configure individual workspaces by folder name or full path to include a Git remote
+and development URLs. This opens pages without starting a development server.
+
+**Fill a file dialog.** Press Alt+Space from a standard Windows Open or Save dialog.
+When the footer says **Fill dialog**, Enter puts the selected path into the original filename
+field and returns focus. A folder gets a trailing backslash. Review and confirm inside the
+dialog. Custom pickers without a recognized filename control keep normal launcher behavior.
+
+**Collect files.** Mark files or folders across searches with Ctrl+Space. Ctrl+B shows the
+collection until you clear it or quit. Drag a file from the shelf to drag the whole selection.
+Use the shelf actions to copy paths, copy or move to a folder, or create a ZIP. For batch rename,
+type a prefix in the shelf, select **Rename files** and confirm twice. `invoice` produces
+`invoice-001.pdf`, `invoice-002.jpg`, and so on, preserving the extensions. Rename refuses
+existing names. A transfer or rename that encounters an error can finish only part of the batch.
+ZIP requires distinct top-level names and rejects links and reparse points.
+
+**Edit a snip.** Ctrl+Shift+S opens capture. A picture now opens in the editor before anything
+is copied. Choose **Markup** for arrows, rectangles, highlighting or permanent black redaction.
+Edits go directly into the image and cannot be undone. Use **Copy text** for Windows OCR,
+**Pin** to keep the picture on top, Ctrl+C to copy or Ctrl+S to save. For drag-out, select
+**Markup → Drag PNG** and drag the image to another app. Keep the preview open until the
+recipient finishes reading the temporary PNG. Closing the window removes the temporary file.
+Earlier exports are separate copies and will retain any content visible at export time.
+
+**Use the clipboard.** The home screen offers relevant actions for the current clipboard,
+including JSON formatting, minification and validation, removing common tracking parameters
+from links, copying a QR code, opening paths, inspecting colors, converting Unix timestamps
+and saving or reading text from images. OCR needs a supported Windows language pack.
+Alt+Shift+V opens clipboard search. Enter restores text as plain text, files as files and
+images as images. Paste requires the original application to regain focus. Ctrl+Shift+C copies
+without pasting. If the target refuses simulated input, paste manually.
+
+Clipboard history is off by default. Enabling it keeps up to 60 items and 48 MiB of payloads
+in memory, with a 24 MiB limit per image. Ctrl+D pins an item for this session, Ctrl+Delete
+forgets a row, and **Clear clipboard history** clears the list including pins. These actions
+leave the system clipboard alone. The app checks clipboard exclusion markers and the owning
+program against the configured list. Some applications omit ownership or sensitivity metadata.
+Disable both history and clipboard actions if you don't want automatic clipboard reads.
+
 ## Settings
 
 `%APPDATA%\SlothSearch\config.toml` (search "SlothSearch settings" or press Ctrl+, in the
@@ -86,6 +152,30 @@ launcher). Hotkeys, Explorer scoping, the web search engine, theme, domain endin
 your own network (`link_domains`, so `nas.home` opens as a link), the folders kept out of
 file results (node_modules, build caches, AppData...), and the project notes folder (`notes`).
 Changes apply the next time it opens.
+
+These optional keys go at the top level of the settings file. Edit existing keys in place.
+Replace the example paths with your own. Leave `content_roots` empty to use discovered Git projects.
+
+```toml
+aliases = { ss = "SlothSearch", dl = "downloads", dash = "https://example.org" }
+providers = { docs = "https://docs.rs/releases/search?query={}" }
+content_roots = ['C:\Code']
+workspaces = { SlothSearch = { editor = true, terminal = true, note = true, remote = true, urls = ["http://localhost:3000"] } }
+
+clipboard_hotkey = "Alt+Shift+V"
+clipboard_actions = true
+clipboard_history = false
+clipboard_minutes = 60
+clipboard_exclude = ["1Password", "KeePass", "KeePassXC", "Bitwarden", "ProtonPass"]
+diagnostics_days = 0
+```
+
+**Search diagnostics** are off by default. A positive `diagnostics_days` records eligible
+query text, selected rank, file-search time and empty results in local `diagnostics.json`.
+Use `slothsearch misses` to see frequent searches, skips of the first result, slow searches
+and empty results. The file keeps at most 1,000 samples for up to 365 days. Clipboard,
+file-content, scoped and window-switcher queries are excluded. Ordinary search text may
+still contain private information. **Clear SlothSearch history** clears diagnostics too.
 
 ## How it works
 
@@ -109,7 +199,10 @@ Run `cargo test --locked` for the regular suite. Tests use a separate profile un
 `target`. To check Everything on a machine where it is installed and running, use
 `cargo test --locked everything_is_found -- --ignored` and
 `cargo test --locked a_running_everything -- --ignored`. Running all ignored tests also
-moves a test file to the Recycle Bin.
+moves a test file to the Recycle Bin. The other opt-in checks run individually with
+`cargo test --locked rg_reads_fixture -- --ignored`,
+`cargo test --locked ocr_reads_generated_image -- --ignored` and
+`cargo test --locked dialog_only_fills_the_original_edit -- --ignored`.
 
 ## Brand
 
