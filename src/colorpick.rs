@@ -340,13 +340,15 @@ unsafe extern "system" fn proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> 
         match msg {
             WM_ERASEBKGND => LRESULT(1),
             WM_PAINT => {
-                overlay::paint(hwnd, |dc, rc| PICKER.with(|p| {
-                    if let Some(p) = p.borrow().as_ref() {
-                        let snap = p.frozen.dib.dc;
-                        let _ = BitBlt(dc, rc.left, rc.top, rc.right - rc.left, rc.bottom - rc.top, Some(snap), rc.left, rc.top, SRCCOPY);
-                        draw_card(dc, snap, p.at, p.frozen.origin, POINT { x: rc.left, y: rc.top });
-                    }
-                }));
+                overlay::paint(hwnd, |dc, rc| {
+                    PICKER.with(|p| {
+                        if let Some(p) = p.borrow().as_ref() {
+                            let snap = p.frozen.dib.dc;
+                            let _ = BitBlt(dc, rc.left, rc.top, rc.right - rc.left, rc.bottom - rc.top, Some(snap), rc.left, rc.top, SRCCOPY);
+                            draw_card(dc, snap, p.at, p.frozen.origin, POINT { x: rc.left, y: rc.top });
+                        }
+                    })
+                });
                 LRESULT(0)
             }
             WM_MOUSEMOVE => {

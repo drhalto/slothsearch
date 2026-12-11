@@ -21,8 +21,14 @@ impl eframe::App for SlothSearch {
     }
 
     fn logic(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
+        self.previews.poll();
+        let mut icons_changed = false;
         while let Ok(msg) = self.rx.try_recv() {
+            icons_changed |= matches!(msg, Msg::Icon(..));
             self.handle(msg, ctx);
+        }
+        if icons_changed {
+            self.trim_textures(ctx.cumulative_frame_nr());
         }
         if !self.visible {
             self.web.trim();
@@ -45,18 +51,25 @@ impl eframe::App for SlothSearch {
         self.keys.append(&mut self.keys_next);
         // Windows' drag loop ate the mouse-up; tell egui the button is free again.
         if std::mem::take(&mut self.release_pointer) {
-            raw.events.insert(0, Event::PointerButton {
-                pos: self.last_pointer.unwrap_or_default(),
-                button: egui::PointerButton::Primary,
-                pressed: false,
-                modifiers: Modifiers::NONE,
-            });
+            raw.events.insert(
+                0,
+                Event::PointerButton {
+                    pos: self.last_pointer.unwrap_or_default(),
+                    button: egui::PointerButton::Primary,
+                    pressed: false,
+                    modifiers: Modifiers::NONE,
+                },
+            );
         }
         let empty = self.query.is_empty();
         let droppable = self.scope.is_some() || self.mode == Mode::Windows || self.filter.is_some();
         let mut taken = Vec::new();
         raw.events.retain(|e| {
-            let Event::Key { key, pressed: true, modifiers: m, .. } = e else { return true };
+            let Event::Key { key, pressed, modifiers: m, repeat, .. } = e else { return true };
+            if !pressed {
+                self.held.remove(key);
+                return true;
+            }
             let plain = !m.ctrl && !m.alt && !m.shift;
             let cmd = match key {
                 Key::ArrowDown if plain => KeyCmd::Down,
@@ -65,7 +78,13 @@ impl eframe::App for SlothSearch {
                 Key::ArrowUp if m.shift && !m.ctrl && !m.alt => KeyCmd::Extend(-1),
                 Key::Space if m.ctrl && !m.shift && !m.alt => KeyCmd::ToggleMark,
                 Key::Tab if m.ctrl => KeyCmd::CycleFilter(if m.shift { -1 } else { 1 }),
-                Key::Tab if !m.ctrl && !m.alt => if m.shift { KeyCmd::Up } else { KeyCmd::Down },
+                Key::Tab if !m.ctrl && !m.alt => {
+                    if m.shift {
+                        KeyCmd::Up
+                    } else {
+                        KeyCmd::Down
+                    }
+                }
                 Key::N if m.ctrl && !m.shift => KeyCmd::Down,
                 Key::P if m.ctrl && !m.shift => KeyCmd::Up,
                 Key::PageDown => KeyCmd::PageDown,
@@ -93,13 +112,20 @@ impl eframe::App for SlothSearch {
                     None => return true,
                 },
             };
+            if !accept_press(&mut self.held, *key, *repeat, &cmd) {
+                return false;
+            }
             taken.push(cmd);
             false
         });
         // Keys handled here run before the search box sees this frame's text. If they came
         // in with typing ("chrome" and Enter in one batch, typed ahead while the launcher
         // opened), they wait a frame so Enter acts on the results for the new text.
-        if !taken.is_empty() && raw.events.iter().any(edits_text) {
+        let editing = raw.events.iter().any(edits_text);
+        if editing || !taken.is_empty() || raw.events.iter().any(|e| matches!(e, Event::PointerButton { pressed: true, .. })) {
+            self.deferred_enter = None;
+        }
+        if !taken.is_empty() && editing {
             self.keys_next.extend(taken);
             ctx.request_repaint();
         } else {
@@ -172,6 +198,21 @@ impl eframe::App for SlothSearch {
 
         self.sync_query();
         self.handle_keys(&ctx);
+        if self.pending_since.is_none()
+            && self.deferred_enter.take() == Some(self.req_id)
+            && self.menu.is_none()
+            && !self.user_moved
+            && self.hiding == 0
+            && focused == Some(true)
+            && !self.files.iter().any(Result::is_err)
+        {
+            // An early Enter can open an exact local match, never a delayed web search.
+            if self.selected_item().is_some_and(|it| matches!(it.target, Target::Path { .. }) && it.title.eq_ignore_ascii_case(self.query.trim())) {
+                self.run(Act::Open, self.selected);
+            } else {
+                self.toast = Some(("Search finished. Press Enter to open the selected result".into(), Instant::now(), false));
+            }
+        }
         if self.hiding > 0 {
             ctx.request_repaint();
             return;
@@ -240,7 +281,7 @@ impl eframe::App for SlothSearch {
             }
             p.hline(panel.x_range().shrink(1.0), footer_rect.top(), Stroke::new(1.0, pal.divider));
             self.footer(ui, footer_rect);
-            if self.actions_open {
+            if self.menu.is_some() {
                 self.actions_menu(ui, panel, footer_rect.top(), moved);
             }
             if self.filter_menu {
@@ -261,6 +302,9 @@ impl SlothSearch {
     fn handle_keys(&mut self, ctx: &egui::Context) {
         let keys = std::mem::take(&mut self.keys);
         for k in keys {
+            if self.hiding > 0 {
+                break;
+            }
             if self.filter_menu {
                 let n = filters::all().len() + 1;
                 match k {
@@ -281,7 +325,15 @@ impl SlothSearch {
                         self.built = None;
                     }
                     KeyCmd::Combo(c) if c == "Enter" => {
-                        let changed = self.renaming.take().is_some_and(|item| self.engine.favorites.rename(&item, &self.query));
+                        let Some(item) = self.renaming.as_ref() else { continue };
+                        let changed = match self.engine.favorites.rename(item, &self.query) {
+                            Ok(changed) => changed,
+                            Err(e) => {
+                                self.show_error(e);
+                                continue;
+                            }
+                        };
+                        self.renaming = None;
                         self.query.clear();
                         self.built = None;
                         if changed {
@@ -292,17 +344,16 @@ impl SlothSearch {
                 }
                 continue;
             }
-            if self.actions_open {
-                let n = self.selected_item().cloned().map_or(0, |it| self.actions_for(&it).len());
+            if let Some(acts) = &self.menu {
+                let n = acts.len();
                 match k {
                     KeyCmd::Down => self.action_sel = (self.action_sel + 1).min(n.saturating_sub(1)),
                     KeyCmd::Up => self.action_sel = self.action_sel.saturating_sub(1),
-                    KeyCmd::Escape | KeyCmd::ToggleActions => self.actions_open = false,
+                    KeyCmd::Escape | KeyCmd::ToggleActions => self.menu = None,
                     KeyCmd::Combo(c) if c == "Enter" => {
-                        let acts = self.selected_item().cloned().map(|it| self.actions_for(&it)).unwrap_or_default();
                         if let Some(a) = acts.get(self.action_sel) {
                             let act = a.act;
-                            self.actions_open = false;
+                            self.menu = None;
                             self.run(act, self.selected);
                         }
                     }
@@ -320,6 +371,7 @@ impl SlothSearch {
                 KeyCmd::Escape => {
                     if !self.query.is_empty() {
                         self.query.clear();
+                        self.sync_query();
                         self.focus_input = true;
                     } else if !self.marked.is_empty() {
                         self.marked.clear();
@@ -338,7 +390,7 @@ impl SlothSearch {
                     self.armed = None;
                 }
                 KeyCmd::ToggleActions if self.selected_item().is_some() => {
-                    self.actions_open = true;
+                    self.menu = self.selected_item().map(|it| self.actions_for(it));
                     self.action_sel = 0;
                     self.action_top = 0;
                     self.action_wheel = 0.0;
@@ -412,6 +464,7 @@ impl SlothSearch {
 
     /// Ctrl+Tab: everything -> apps -> files -> folders -> PDFs -> ... -> everything.
     fn cycle_filter(&mut self, d: i32) {
+        self.mode = Mode::All;
         let n = filters::CYCLE.len() as i32 + 1;
         let cur = self.effective().0.and_then(|f| filters::CYCLE.iter().position(|k| *k == f.key)).map_or(0, |i| i as i32 + 1);
         let next = (cur + d).rem_euclid(n);
@@ -425,6 +478,7 @@ impl SlothSearch {
 
     /// From the filter menu: 0 is "All types", then `filters::all()` in order.
     fn pick_filter(&mut self, i: usize) {
+        self.mode = Mode::All;
         self.filter = if i == 0 { None } else { filters::all().get(i - 1).and_then(|(k, _, _)| filters::lookup(k)) };
         if self.query.to_lowercase().contains("type:") {
             self.query = filters::parse(&self.query).1;
@@ -438,15 +492,36 @@ impl SlothSearch {
     /// Runs the selected row's action bound to this shortcut, if it has one.
     fn combo(&mut self, keys: &str) {
         let Some(item) = self.selected_item().cloned() else { return };
+        if matches!(keys, "Enter" | "Shift+Enter") && self.defer_web(&item) {
+            return;
+        }
         let acts = self.actions_for(&item);
-        let act = acts.iter().find(|a| a.keys == keys).map(|a| a.act).or_else(|| {
-            // Shift+Enter is just Enter.
-            (keys == "Shift+Enter").then(|| acts.first().map(|a| a.act)).flatten()
-        });
+        let act =
+            acts.iter().find(|a| a.keys == keys).map(|a| a.act).or_else(|| (keys == "Shift+Enter").then(|| acts.first().map(|a| a.act)).flatten());
         if let Some(act) = act {
-            self.actions_open = false;
+            self.menu = None;
             self.run(act, self.selected);
         }
+    }
+
+    fn defer_web(&mut self, item: &Item) -> bool {
+        if self.menu.is_none() && !self.user_moved && self.implicit_web(item) {
+            if self.pending_since.is_some() {
+                self.deferred_enter = Some(self.req_id);
+                return true;
+            }
+            if self.files.iter().any(Result::is_err) {
+                self.show_error("File search unavailable. Choose the web result explicitly with Ctrl+K".into());
+                return true;
+            }
+        }
+        false
+    }
+
+    fn implicit_web(&self, item: &Item) -> bool {
+        matches!(item.target, Target::Web { .. })
+            || matches!(item.target, Target::Url { ref url } if !url.starts_with("everything:"))
+                && crate::search::looks_like_file_name(&self.query, &self.engine.cfg.link_domains)
     }
 
     fn select(&mut self, i: usize) {
@@ -517,7 +592,7 @@ impl SlothSearch {
         bresp.widget_info(|| WidgetInfo::labeled(WidgetType::Button, true, "Filter by type"));
         if bresp.clicked() {
             self.filter_menu = !self.filter_menu;
-            self.actions_open = false;
+            self.menu = None;
             self.filter_sel = filter.as_ref().and_then(|f| filters::all().iter().position(|(k, _, _)| *k == f.key)).map_or(0, |i| i + 1);
         }
 
@@ -558,12 +633,10 @@ impl SlothSearch {
             self.select_all = false;
             let mut state = out.state;
             let n = self.query.chars().count();
-            state
-                .cursor
-                .set_char_range(Some(egui::text::CCursorRange::two(egui::text::CCursor::new(0), egui::text::CCursor::new(n))));
+            state.cursor.set_char_range(Some(egui::text::CCursorRange::two(egui::text::CCursor::new(0), egui::text::CCursor::new(n))));
             state.store(ui.ctx(), id);
         }
-        if !out.response.has_focus() && self.visible && !self.actions_open && !self.filter_menu {
+        if !out.response.has_focus() && self.visible && self.menu.is_none() && !self.filter_menu {
             out.response.request_focus();
         }
 
@@ -599,6 +672,8 @@ impl SlothSearch {
             let p = ui.painter();
             if self.pending_since.is_some() {
                 p.text(rect.center() + vec2(0.0, 20.0), Align2::CENTER_CENTER, "Searching…", regular(14.0), pal.faint);
+            } else if self.files.iter().any(Result::is_err) {
+                p.text(rect.center(), Align2::CENTER_CENTER, "File search unavailable", regular(14.0), pal.warn);
             } else {
                 // The mascot owns up to it.
                 let art = Rect::from_center_size(rect.center() + vec2(0.0, 6.0), vec2(132.0, 132.0));
@@ -619,7 +694,7 @@ impl SlothSearch {
             .id_salt("results")
             .auto_shrink([false, false])
             // The open actions menu takes the wheel.
-            .scroll_source(egui::containers::scroll_area::ScrollSource { mouse_wheel: !self.actions_open, ..Default::default() })
+            .scroll_source(egui::containers::scroll_area::ScrollSource { mouse_wheel: self.menu.is_none(), ..Default::default() })
             .max_height(rect.height())
             .show(ui, |ui| {
                 ui.spacing_mut().item_spacing = vec2(0.0, 0.0);
@@ -627,13 +702,7 @@ impl SlothSearch {
                 let mut flat = 0usize;
                 for sec in &sections {
                     let (hr, _) = ui.allocate_exact_size(vec2(rect.width(), HEADER_H), Sense::hover());
-                    ui.painter().text(
-                        pos2(hr.left() + 22.0, hr.bottom() - 9.0),
-                        Align2::LEFT_BOTTOM,
-                        &sec.title,
-                        semibold(12.0),
-                        pal.faint,
-                    );
+                    ui.painter().text(pos2(hr.left() + 22.0, hr.bottom() - 9.0), Align2::LEFT_BOTTOM, &sec.title, semibold(12.0), pal.faint);
                     for item in &sec.items {
                         let selected = flat == self.selected;
                         let resp = self.row(ui, item, selected, flat, rect.width());
@@ -660,11 +729,12 @@ impl SlothSearch {
         self.sections = sections;
 
         if let Some(i) = hovered
-            && !self.actions_open
+            && self.menu.is_none()
             && i != self.selected
         {
             self.selected = i;
             self.user_moved = true;
+            self.deferred_enter = None;
             self.armed = None;
         }
         let mods = ui.input(|i| i.modifiers);
@@ -674,12 +744,12 @@ impl SlothSearch {
         } else if let Some(i) = context {
             self.selected = i;
             self.user_moved = true;
-            self.actions_open = true;
+            self.menu = self.selected_item().map(|it| self.actions_for(it));
             self.action_sel = 0;
             self.action_top = 0;
             self.action_wheel = 0.0;
         } else if let Some(i) = clicked {
-            self.actions_open = false;
+            self.menu = None;
             self.armed = None;
             if mods.ctrl {
                 self.toggle_mark(i);
@@ -708,6 +778,9 @@ impl SlothSearch {
             let picked = if marked { ", in selection" } else { "" };
             WidgetInfo::selected(WidgetType::SelectableLabel, true, selected, format!("{}, {}{picked}", item.title, item.kind.label()))
         });
+        if !ui.clip_rect().intersects(rect) {
+            return resp;
+        }
         let p = ui.painter();
         let bg = rect.shrink2(vec2(8.0, 2.0));
         if marked {
@@ -794,7 +867,7 @@ impl SlothSearch {
         let pal = self.pal;
         // Shell icons come in 16/32/48/256; ask for one at least as big as the slot.
         let need = rect.width() * ui.ctx().pixels_per_point();
-        let px = if need <= 48.0 { 48 } else { 256 };
+        let px = if rect.width() <= 28.0 || need <= 48.0 { 48 } else { 256 };
         match icon {
             Icon::Shell(key) => {
                 if let Some(tex) = self.texture(key, px) {
@@ -821,7 +894,7 @@ impl SlothSearch {
     fn web_source(item: &Item) -> Option<Source> {
         let local = |p: &str| crate::util::is_local_drive(p);
         match &item.target {
-            Target::Path { path, folder: false } if local(path) => Source::for_path(path),
+            Target::Path { path, folder: false } if local(path) => Source::for_path(path, item.modified),
             Target::Url { url } if url.starts_with("http://") || url.starts_with("https://") => Some(Source::Url(url.clone())),
             _ => None,
         }
@@ -843,7 +916,19 @@ impl SlothSearch {
         };
         let src = match &card {
             Some(c) => Some(c.clone().map(Source::Card)),
+            None if !self.user_moved && self.implicit_web(&item) => None,
             None => Self::web_source(&item).map(Some),
+        };
+        let preparing_page = !self.web.broken && matches!(src, Some(Some(Source::Markdown(..) | Source::Card(_))));
+        let src = match src {
+            Some(Some(job @ (Source::Markdown(..) | Source::Card(_)))) if !self.web.broken => {
+                match self.previews.get(preview::Request::Page(job, pal.dark)) {
+                    Some(preview::Content::Page(page)) => Some(Some(page.clone())),
+                    None => Some(None),
+                    _ => None,
+                }
+            }
+            other => other,
         };
         if let Some(src) = src.filter(|_| !self.web.broken) {
             if !self.panel_settled {
@@ -890,7 +975,12 @@ impl SlothSearch {
         let path = item.target.path().map(str::to_string);
         let ext = path.as_deref().map(extension).unwrap_or_default();
         let text_lines = match (&item.target, &path) {
-            (Target::Path { folder: false, .. }, Some(pth)) if is_texty(&ext) => self.text_preview(pth, item.size, item.modified),
+            (Target::Path { folder: false, .. }, Some(pth)) if !preparing_page && is_texty(&ext) && item.size.unwrap_or(0) < 50_000_000 => {
+                match self.previews.get(preview::Request::Text(pth.clone(), item.modified)) {
+                    Some(preview::Content::Lines(lines)) => Some(lines),
+                    _ => None,
+                }
+            }
             _ => None,
         };
         if let Target::Calc { .. } = item.target {
@@ -961,7 +1051,10 @@ impl SlothSearch {
             Target::Path { path, folder } => {
                 rows.push(("Where", tilde(crate::util::parent(path))));
                 if *folder {
-                    if let Some(n) = self.folder_count(path) {
+                    if card.is_none()
+                        && let Some(preview::Content::Count(n)) = self.previews.get(preview::Request::Folder(path.clone(), item.modified))
+                    {
+                        let n = *n;
                         rows.push(("Contains", if n >= 1000 { "1,000+ items".into() } else { format!("{n} items") }));
                     }
                 } else if let Some(s) = item.size {
@@ -1089,47 +1182,6 @@ impl SlothSearch {
         detail_rows(&p, pal, rect, y + 2.0, rows);
     }
 
-    fn text_preview(&mut self, path: &str, size: Option<u64>, modified: Option<u64>) -> Option<Vec<String>> {
-        let key = (path.to_string(), modified);
-        if let Some(v) = self.text_previews.get(&key) {
-            return v.clone();
-        }
-        // Local drives only; a network share could stall the UI.
-        let local = crate::util::is_local_drive(path);
-        let lines = (local && size.unwrap_or(0) < 50_000_000)
-            .then(|| {
-                use std::io::Read;
-                let mut buf = vec![0u8; 4096];
-                let n = std::fs::File::open(path).and_then(|mut f| f.read(&mut buf)).ok()?;
-                buf.truncate(n);
-                if buf.contains(&0) {
-                    return None; // binary
-                }
-                let text = String::from_utf8_lossy(&buf).replace('\t', "    ");
-                let v: Vec<String> = text.lines().take(14).map(|l| l.chars().take(160).collect()).collect();
-                (!v.is_empty()).then_some(v)
-            })
-            .flatten();
-        if self.text_previews.len() > 300 {
-            self.text_previews.clear();
-        }
-        self.text_previews.insert(key, lines.clone());
-        lines
-    }
-
-    fn folder_count(&mut self, path: &str) -> Option<usize> {
-        if let Some(v) = self.folder_counts.get(path) {
-            return *v;
-        }
-        let local = crate::util::is_local_drive(path);
-        let n = local.then(|| std::fs::read_dir(path).ok().map(|d| d.take(1000).count())).flatten();
-        if self.folder_counts.len() > 300 {
-            self.folder_counts.clear();
-        }
-        self.folder_counts.insert(path.to_string(), n);
-        n
-    }
-
     // -----------------------------------------------------------------------------------
 
     fn footer(&mut self, ui: &mut Ui, rect: Rect) {
@@ -1158,9 +1210,25 @@ impl SlothSearch {
             (glyph::WARNING, format!("Press Enter again to {}", name.to_lowercase()), pal.warn)
         } else if !self.marked.is_empty() {
             let n = self.marked.len();
-            (glyph::CHECK, format!("{n} selected \u{00B7} drag them out, Ctrl+Shift+F copies, Ctrl+Delete recycles \u{00B7} Esc clears"), pal.accent_text)
-        } else if let Some(w) = &self.warning {
+            (
+                glyph::CHECK,
+                format!("{n} selected \u{00B7} drag them out, Ctrl+Shift+F copies, Ctrl+Delete recycles \u{00B7} Esc clears"),
+                pal.accent_text,
+            )
+        } else if let Some(w) = self
+            .engine
+            .favorites
+            .storage
+            .error
+            .as_ref()
+            .or(self.engine.history.storage.error.as_ref())
+            .or(self.engine.history.save_error.as_ref())
+            .or(self.warning.as_ref())
+        {
             (glyph::WARNING, w.clone(), pal.warn)
+        } else if self.files.iter().any(|r| matches!(r, Err(Error::NoReply))) {
+            let text = if self.files.iter().any(Result::is_ok) { "Some file results timed out" } else { "Everything timed out. Try again" };
+            (glyph::WARNING, text.into(), pal.warn)
         } else if self.health == Some(Health::NotRunning) && self.everything_missing {
             (glyph::WARNING, "File search needs Everything: winget install voidtools.Everything".into(), pal.warn)
         } else if self.health == Some(Health::Indexing) {
@@ -1168,11 +1236,8 @@ impl SlothSearch {
         } else if self.health == Some(Health::NotRunning) {
             (glyph::WARNING, "Everything isn't running — file results are off. Search \u{201C}restart everything\u{201D}".into(), pal.warn)
         } else if let Some(Health::Ready(age)) = self.health.filter(|h| matches!(h, Health::Ready(s) if *s > 15 * 60)) {
-            let stale = if age >= 2_592_000 {
-                format!("{} days", age / 86_400)
-            } else {
-                human_age(now_secs().saturating_sub(age)).replace(" ago", "")
-            };
+            let stale =
+                if age >= 2_592_000 { format!("{} days", age / 86_400) } else { human_age(now_secs().saturating_sub(age)).replace(" ago", "") };
             (glyph::WARNING, format!("Everything's index looks stuck ({stale} since the last change)"), pal.warn)
         } else if let Some(f) = self.effective().0 {
             (glyph::FILTER, format!("Showing {} \u{00B7} Ctrl+Tab cycles types \u{00B7} Backspace clears", f.label), pal.faint)
@@ -1244,10 +1309,10 @@ impl SlothSearch {
     fn actions_menu(&mut self, ui: &mut Ui, panel: Rect, bottom: f32, moved: bool) {
         let pal = self.pal;
         let Some(item) = self.selected_item().cloned() else {
-            self.actions_open = false;
+            self.menu = None;
             return;
         };
-        let acts = self.actions_for(&item);
+        let Some(acts) = &self.menu else { return };
         let n = acts.len();
         let w = 320.0;
         // As tall as its actions, up to the room between the search bar and the footer;
@@ -1279,8 +1344,20 @@ impl SlothSearch {
             // Which way the hidden actions are.
             let y = rect.top() + 21.0;
             let (up, down) = (self.action_top > 0, self.action_top + rows < n);
-            p.text(pos2(rect.right() - 36.0, y), Align2::CENTER_CENTER, '\u{E70E}'.to_string(), icon_font(10.0), if up { pal.dim } else { pal.divider });
-            p.text(pos2(rect.right() - 18.0, y), Align2::CENTER_CENTER, '\u{E70D}'.to_string(), icon_font(10.0), if down { pal.dim } else { pal.divider });
+            p.text(
+                pos2(rect.right() - 36.0, y),
+                Align2::CENTER_CENTER,
+                '\u{E70E}'.to_string(),
+                icon_font(10.0),
+                if up { pal.dim } else { pal.divider },
+            );
+            p.text(
+                pos2(rect.right() - 18.0, y),
+                Align2::CENTER_CENTER,
+                '\u{E70D}'.to_string(),
+                icon_font(10.0),
+                if down { pal.dim } else { pal.divider },
+            );
         }
 
         let mut run = None;
@@ -1303,12 +1380,12 @@ impl SlothSearch {
             keycaps(&p, pal, rr.right() - 10.0, rr.center().y, &parts);
         }
         if let Some(act) = run {
-            self.actions_open = false;
+            self.menu = None;
             self.run(act, self.selected);
         }
         // Clicking elsewhere in the panel closes the menu.
         if ui.input(|i| i.pointer.any_pressed()) && ui.input(|i| i.pointer.hover_pos()).is_some_and(|pt| !rect.contains(pt)) {
-            self.actions_open = false;
+            self.menu = None;
         }
     }
 }
@@ -1331,16 +1408,20 @@ impl SlothSearch {
         let bg = if pal.dark { Color32::from_rgb(40, 40, 46) } else { Color32::from_rgb(255, 255, 255) };
         p.rect_filled(rect, r, bg);
         p.rect_stroke(rect, r, Stroke::new(1.0, pal.border), StrokeKind::Inside);
-        p.text(pos2(rect.left() + 16.0, rect.top() + 18.0), Align2::LEFT_CENTER, "Filter by type \u{00B7} or type type:pdf", semibold(12.0), pal.faint);
+        p.text(
+            pos2(rect.left() + 16.0, rect.top() + 18.0),
+            Align2::LEFT_CENTER,
+            "Filter by type \u{00B7} or type type:pdf",
+            semibold(12.0),
+            pal.faint,
+        );
 
         let mut pick = None;
         for (i, (key, label, g)) in entries.iter().enumerate() {
             // Column-major, so Up/Down walks down a column.
             let (col, row) = (i / rows, i % rows);
-            let rr = Rect::from_min_size(
-                pos2(rect.left() + 8.0 + col as f32 * col_w, rect.top() + 34.0 + row as f32 * row_h),
-                vec2(col_w - 4.0, row_h),
-            );
+            let rr =
+                Rect::from_min_size(pos2(rect.left() + 8.0 + col as f32 * col_w, rect.top() + 34.0 + row as f32 * row_h), vec2(col_w - 4.0, row_h));
             let resp = ui.interact(rr, egui::Id::new(("filter", i)), Sense::click());
             if resp.hovered() && moved {
                 self.filter_sel = i;
@@ -1353,7 +1434,13 @@ impl SlothSearch {
             }
             let on = key.map(str::to_string) == current;
             let fg = if on { pal.accent_text } else { pal.text };
-            p.text(pos2(rr.left() + 12.0, rr.center().y), Align2::LEFT_CENTER, g.to_string(), icon_font(12.0), if on { pal.accent_text } else { pal.dim });
+            p.text(
+                pos2(rr.left() + 12.0, rr.center().y),
+                Align2::LEFT_CENTER,
+                g.to_string(),
+                icon_font(12.0),
+                if on { pal.accent_text } else { pal.dim },
+            );
             p.text(pos2(rr.left() + 34.0, rr.center().y), Align2::LEFT_CENTER, *label, regular(13.0), fg);
             if on {
                 p.text(pos2(rr.right() - 10.0, rr.center().y), Align2::RIGHT_CENTER, '\u{E73E}'.to_string(), icon_font(11.0), pal.accent_text);
@@ -1391,8 +1478,16 @@ fn detail_rows(p: &egui::Painter, pal: Palette, rect: Rect, mut y: f32, rows: Ve
 fn edits_text(e: &Event) -> bool {
     matches!(
         e,
+        Event::Key { key: Key::Z | Key::Y, pressed: true, modifiers, .. } if modifiers.ctrl
+    ) || matches!(
+        e,
         Event::Text(_) | Event::Paste(_) | Event::Cut | Event::Ime(_) | Event::Key { key: Key::Backspace | Key::Delete, pressed: true, .. }
     )
+}
+
+// Raw winit events may have repeat=false until egui processes them.
+fn accept_press(held: &mut std::collections::HashSet<Key>, key: Key, repeat: bool, cmd: &KeyCmd) -> bool {
+    !matches!(cmd, KeyCmd::Combo(_) | KeyCmd::Nth(_) | KeyCmd::ToggleActions | KeyCmd::ToggleMark) || (held.insert(key) && !repeat)
 }
 
 const ACTION_ROW_H: f32 = 34.0;
@@ -1487,26 +1582,200 @@ fn highlighted(title: &str, hl: &[u32], pal: Palette, max_w: f32, big: bool) -> 
 fn is_texty(ext: &str) -> bool {
     matches!(
         ext,
-        "txt" | "md" | "rs" | "toml" | "json" | "jsonc" | "js" | "mjs" | "cjs" | "ts" | "tsx" | "jsx" | "py" | "css" | "scss"
-            | "html" | "htm" | "xml" | "yml" | "yaml" | "ini" | "cfg" | "conf" | "log" | "csv" | "tsv" | "ps1" | "psm1" | "sh"
-            | "bat" | "cmd" | "c" | "h" | "cpp" | "hpp" | "cc" | "cs" | "java" | "kt" | "go" | "rb" | "php" | "sql" | "env"
-            | "gitignore" | "lua" | "swift" | "vue" | "svelte" | "astro" | "prisma" | "graphql" | "gd" | "glsl" | "wgsl" | "hlsl"
-            | "srt" | "vtt" | "properties" | "gradle" | "dockerfile" | "makefile" | "cmake" | "tex" | "r" | "dart" | "zig"
+        "txt"
+            | "md"
+            | "rs"
+            | "toml"
+            | "json"
+            | "jsonc"
+            | "js"
+            | "mjs"
+            | "cjs"
+            | "ts"
+            | "tsx"
+            | "jsx"
+            | "py"
+            | "css"
+            | "scss"
+            | "html"
+            | "htm"
+            | "xml"
+            | "yml"
+            | "yaml"
+            | "ini"
+            | "cfg"
+            | "conf"
+            | "log"
+            | "csv"
+            | "tsv"
+            | "ps1"
+            | "psm1"
+            | "sh"
+            | "bat"
+            | "cmd"
+            | "c"
+            | "h"
+            | "cpp"
+            | "hpp"
+            | "cc"
+            | "cs"
+            | "java"
+            | "kt"
+            | "go"
+            | "rb"
+            | "php"
+            | "sql"
+            | "env"
+            | "gitignore"
+            | "lua"
+            | "swift"
+            | "vue"
+            | "svelte"
+            | "astro"
+            | "prisma"
+            | "graphql"
+            | "gd"
+            | "glsl"
+            | "wgsl"
+            | "hlsl"
+            | "srt"
+            | "vtt"
+            | "properties"
+            | "gradle"
+            | "dockerfile"
+            | "makefile"
+            | "cmake"
+            | "tex"
+            | "r"
+            | "dart"
+            | "zig"
     )
 }
 
 fn is_thumbable(ext: &str) -> bool {
     matches!(
         ext,
-        "png" | "jpg" | "jpeg" | "gif" | "bmp" | "webp" | "tif" | "tiff" | "heic" | "ico" | "svg" | "mp4" | "mov" | "mkv"
-            | "avi" | "webm" | "wmv" | "m4v" | "pdf" | "psd" | "blend" | "stl" | "3mf" | "glb" | "fbx" | "obj" | "docx"
-            | "xlsx" | "pptx"
+        "png"
+            | "jpg"
+            | "jpeg"
+            | "gif"
+            | "bmp"
+            | "webp"
+            | "tif"
+            | "tiff"
+            | "heic"
+            | "ico"
+            | "svg"
+            | "mp4"
+            | "mov"
+            | "mkv"
+            | "avi"
+            | "webm"
+            | "wmv"
+            | "m4v"
+            | "pdf"
+            | "psd"
+            | "blend"
+            | "stl"
+            | "3mf"
+            | "glb"
+            | "fbx"
+            | "obj"
+            | "docx"
+            | "xlsx"
+            | "pptx"
     )
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn release_required_for_actions_but_not_navigation() {
+        for (key, cmd) in
+            [(Key::Enter, KeyCmd::Combo("Enter".into())), (Key::Delete, KeyCmd::Combo("Ctrl+Delete".into())), (Key::Num1, KeyCmd::Nth(0))]
+        {
+            let mut held = Default::default();
+            assert!(accept_press(&mut held, key, false, &cmd));
+            assert!(!accept_press(&mut held, key, false, &cmd));
+            assert!(!accept_press(&mut held, key, true, &cmd));
+            assert!(accept_press(&mut held, Key::ArrowDown, true, &KeyCmd::Down));
+            held.remove(&key);
+            assert!(accept_press(&mut held, key, false, &cmd));
+        }
+    }
+
+    #[test]
+    fn delayed_replies_keep_actions_stable_and_web_opt_in() {
+        let ctx = egui::Context::default();
+        let (tx, _rx) = channel();
+        let mut app = SlothSearch::init(ctx.clone(), 0, (config::Config::default(), None), channel(), tx);
+        let reply = |app: &mut SlothSearch, names: &[&str], total| {
+            let hits = names
+                .iter()
+                .map(|name| everything::Hit { name: name.to_string(), dir: r"C:\Docs".into(), folder: false, size: None, modified: None })
+                .collect();
+            app.handle(
+                Msg::Files(everything::Response { id: app.req_id, results: vec![Ok(Results { total, hits })], elapsed: Duration::ZERO }),
+                &ctx,
+            );
+        };
+
+        app.query = "ZZtest-worksheet-23.xlsx".into();
+        app.sync_query();
+        let web = app.selected_item().unwrap().clone();
+        assert!(app.defer_web(&web));
+        assert_eq!(app.deferred_enter, Some(app.req_id));
+        app.query = "deploy.sh".into();
+        app.sync_query();
+        assert_eq!(app.deferred_enter, None);
+        let ambiguous = app.selected_item().unwrap().clone();
+        assert!(app.defer_web(&ambiguous));
+        reply(&mut app, &["deploy.sh"], 1);
+        app.query = "deploy".into();
+        app.sync_query();
+        app.keys = vec![KeyCmd::ToggleActions, KeyCmd::Down, KeyCmd::Down];
+        app.handle_keys(&ctx);
+        reply(&mut app, &["deploy", "deploy.sh"], 2);
+        assert_eq!(app.selected_item().unwrap().title, "deploy.sh");
+        assert_eq!(app.menu.as_ref().unwrap()[app.action_sel].act, Act::Reveal);
+        reply(&mut app, &["deploy"], 1);
+        assert!(app.menu.is_none());
+
+        app.mode = Mode::Windows;
+        app.query = "type:pdf inv".into();
+        app.sync_query();
+        assert_eq!(app.mode, Mode::All);
+        reply(&mut app, &["invitation.pdf"], 87);
+        app.query = "invoice".into();
+        app.sync_query();
+        assert!(app.pending_since.is_some() && app.flat.is_empty());
+        app.query = "unique-review-file.txt".into();
+        app.filter = None;
+        app.sync_query();
+        app.handle(Msg::Files(everything::Response { id: app.req_id, results: vec![Err(Error::NoReply)], elapsed: Duration::ZERO }), &ctx);
+        assert!(app.defer_web(&web));
+        assert!(app.toast.as_ref().unwrap().2);
+        app.select(0);
+        assert!(!app.defer_web(&web));
+
+        let path = crate::util::data_dir().join("move-favorite.json");
+        let (_, storage) = crate::util::JsonFile::load::<crate::favorites::Favorites>(path.clone());
+        app.engine.favorites = crate::favorites::Favorites { items: Vec::new(), storage };
+        for id in ["home", "downloads", "documents"] {
+            app.engine.favorites.toggle(&crate::search::command_item(commands::find(id).unwrap())).unwrap();
+        }
+        app.query.clear();
+        app.sync_query();
+        app.select(2);
+        let old = app.selected_item().unwrap().target.clone();
+        app.run(Act::MoveUp, 2);
+        app.sync_query();
+        assert_eq!(app.selected, 1);
+        assert_eq!(app.selected_item().unwrap().target, old);
+        std::fs::remove_file(path).unwrap();
+    }
 
     #[test]
     fn actions_menu_fits_and_follows_the_selection() {

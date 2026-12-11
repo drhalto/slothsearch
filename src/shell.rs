@@ -11,9 +11,7 @@ use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
 use windows::Win32::Graphics::Gdi::{GetMonitorInfoW, MONITOR_DEFAULTTONEAREST, MONITORINFO, MonitorFromPoint, MonitorFromWindow};
 use windows::Win32::System::Com::{COINIT_APARTMENTTHREADED, CoInitializeEx};
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
-use windows::Win32::UI::HiDpi::{
-    DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2, GetDpiForMonitor, MDT_EFFECTIVE_DPI, SetThreadDpiAwarenessContext,
-};
+use windows::Win32::UI::HiDpi::{DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2, GetDpiForMonitor, MDT_EFFECTIVE_DPI, SetThreadDpiAwarenessContext};
 use windows::Win32::UI::Input::KeyboardAndMouse::{HOT_KEY_MODIFIERS, MOD_NOREPEAT, RegisterHotKey, UnregisterHotKey};
 use windows::Win32::UI::Shell::*;
 use windows::Win32::UI::WindowsAndMessaging::*;
@@ -52,7 +50,11 @@ pub enum TrayCmd {
 }
 
 pub enum Event {
-    Show { scope: Option<Scope>, wins: Vec<Win>, mode: Mode },
+    Show {
+        scope: Option<Scope>,
+        wins: Vec<Win>,
+        mode: Mode,
+    },
     Hide,
     Tray(TrayCmd),
     /// Registration failed for these hotkeys (taken by another app).
@@ -98,21 +100,8 @@ pub fn spawn(ui: isize, hotkey: String, switcher: String, explorer_scope: bool, 
                 ..Default::default()
             };
             RegisterClassExW(&wc);
-            let hwnd = CreateWindowExW(
-                WS_EX_TOOLWINDOW,
-                CLASS,
-                w!("SlothSearch shell"),
-                WS_POPUP,
-                0,
-                0,
-                0,
-                0,
-                None,
-                None,
-                Some(hinst.into()),
-                None,
-            )
-            .expect("shell window");
+            let hwnd = CreateWindowExW(WS_EX_TOOLWINDOW, CLASS, w!("SlothSearch shell"), WS_POPUP, 0, 0, 0, 0, None, None, Some(hinst.into()), None)
+                .expect("shell window");
             let taskbar_created = RegisterWindowMessageW(w!("TaskbarCreated"));
             STATE.with(|s| {
                 *s.borrow_mut() = Some(State {
@@ -165,12 +154,7 @@ fn with_state<R>(f: impl FnOnce(&mut State) -> R) -> Option<R> {
 }
 
 fn tray_data(hwnd: HWND) -> NOTIFYICONDATAW {
-    NOTIFYICONDATAW {
-        cbSize: size_of::<NOTIFYICONDATAW>() as u32,
-        hWnd: hwnd,
-        uID: 1,
-        ..Default::default()
-    }
+    NOTIFYICONDATAW { cbSize: size_of::<NOTIFYICONDATAW>() as u32, hWnd: hwnd, uID: 1, ..Default::default() }
 }
 
 fn add_tray(hwnd: HWND, hotkey: &str) {
@@ -286,12 +270,7 @@ pub fn update_settings(hotkey: &str, switcher: &str, explorer_scope: bool) {
         let Ok(hwnd) = FindWindowW(CLASS, PCWSTR::null()) else { return };
         // STATE lives on the shell thread, so the strings travel through PENDING.
         *PENDING.lock().unwrap() = Some((hotkey.to_string(), switcher.to_string(), explorer_scope));
-        let _ = PostMessageW(
-            Some(hwnd),
-            WM_APP_HOTKEYS,
-            WPARAM(pack(parse_hotkey(hotkey))),
-            LPARAM(pack(parse_hotkey(switcher)) as isize),
-        );
+        let _ = PostMessageW(Some(hwnd), WM_APP_HOTKEYS, WPARAM(pack(parse_hotkey(hotkey))), LPARAM(pack(parse_hotkey(switcher)) as isize));
     }
 }
 
@@ -369,6 +348,7 @@ pub fn hide(ui: isize) {
 /// Removes the tray icon and exits, after closing the file of a recording in progress.
 pub fn quit() -> ! {
     crate::record::finish();
+    crate::webpreview::cleanup();
     unsafe {
         if let Ok(hwnd) = FindWindowW(CLASS, PCWSTR::null()) {
             remove_tray(hwnd);

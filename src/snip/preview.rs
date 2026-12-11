@@ -13,8 +13,7 @@ use windows::Win32::System::Com::{COINIT_APARTMENTTHREADED, CoInitializeEx};
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::UI::HiDpi::{AdjustWindowRectExForDpi, GetDpiForMonitor, MDT_EFFECTIVE_DPI};
 use windows::Win32::UI::Input::KeyboardAndMouse::{
-    GetKeyState, ReleaseCapture, SetCapture, TME_LEAVE, TRACKMOUSEEVENT, TrackMouseEvent, VK_C, VK_CONTROL, VK_ESCAPE, VK_RETURN,
-    VK_S, VK_W,
+    GetKeyState, ReleaseCapture, SetCapture, TME_LEAVE, TRACKMOUSEEVENT, TrackMouseEvent, VK_C, VK_CONTROL, VK_ESCAPE, VK_RETURN, VK_S, VK_W,
 };
 use windows::Win32::UI::WindowsAndMessaging::*;
 use windows::core::{HSTRING, PCWSTR, w};
@@ -106,9 +105,8 @@ pub fn show(shot: Shot, copied: bool) {
     unsafe {
         let _ = CoInitializeEx(None, COINIT_APARTMENTTHREADED); // For the save dialog.
         let hinst = GetModuleHandleW(None).unwrap_or_default();
-        let icon = |side: i32| {
-            LoadImageW(Some(hinst.into()), PCWSTR(1 as _), IMAGE_ICON, side, side, LR_SHARED).map(|h| HICON(h.0)).unwrap_or_default()
-        };
+        let icon =
+            |side: i32| LoadImageW(Some(hinst.into()), PCWSTR(1 as _), IMAGE_ICON, side, side, LR_SHARED).map(|h| HICON(h.0)).unwrap_or_default();
         let class = w!("SlothSearchSnipPreview");
         let wc = WNDCLASSEXW {
             cbSize: size_of::<WNDCLASSEXW>() as u32,
@@ -410,10 +408,26 @@ fn draw(dc: HDC, rc: &RECT, client: &RECT, p: &Preview) {
             let down = hot && p.pressed == Some(i);
             let (back, edge, ink) = match btn {
                 Btn::Save => {
-                    let back = if down { mix(p.accent, [0, 0, 0], 0.15) } else if hot { mix(p.accent, [255, 255, 255], 0.12) } else { p.accent };
+                    let back = if down {
+                        mix(p.accent, [0, 0, 0], 0.15)
+                    } else if hot {
+                        mix(p.accent, [255, 255, 255], 0.12)
+                    } else {
+                        p.accent
+                    };
                     (back, None, INK_ON_ACCENT)
                 }
-                Btn::Copy => ([if down { 39 } else if hot { 55 } else { 45 }; 3], Some(EDGE), TEXT),
+                Btn::Copy => (
+                    [if down {
+                        39
+                    } else if hot {
+                        55
+                    } else {
+                        45
+                    }; 3],
+                    Some(EDGE),
+                    TEXT,
+                ),
             };
             rounded(dc, *r, px(5.0), back, edge);
             SetTextColor(dc, colorref(ink));

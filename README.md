@@ -52,16 +52,23 @@ Needs Windows 11 (or 10 with WebView2) and Everything 1.4 running.
   text, a file filter lists the newest of that type (`type:pdf` = recent PDFs). Works inside an
   Explorer folder too.
 - **From Explorer:** open it while an Explorer window is in front and it searches that folder
-  (the active tab), and Enter on a folder navigates that same window. Backspace on an empty box
-  searches everywhere instead.
+  (the active tab). Enter on a folder navigates that same tab. If the tab has closed, the
+  folder opens separately. Backspace on an empty box searches everywhere instead.
 - **Windows:** Alt+` (or `type:window`) lists open windows in Alt+Tab order.
 - **Colors:** Ctrl+Shift+P picks one off the screen, or type `#3b82f6` / `rgb(59, 130, 246)`.
   Under it come colors that go with it (complementary, analogous, triadic) and lighter and
   darker versions, worked out in OKLCH so they keep the lightness you see. Enter copies HEX,
   Ctrl+R RGB, Ctrl+H HSL; Ctrl+Enter on a palette color builds a palette from that one.
 - **Preview pane:** text files show their first lines, images and videos show Explorer's
-  thumbnail, and HTML, Markdown, SVG and PDF render live in WebView2 (scripts off). Typed URLs,
-  `localhost:3000` included, render the live page after a short pause.
+  thumbnail, and WebView2 renders HTML, Markdown, SVG and PDF. Local previews disable scripts
+  and block remote resources. Selected web addresses, including `localhost:3000`, load after
+  a short pause.
+- While file search is pending, Enter on an automatically selected web search or ambiguous
+  link like `deploy.sh` waits for the result. An exact local match can open automatically.
+  Otherwise, confirm your choice after the search finishes. If it times out, select the web
+  row explicitly or use Ctrl+K.
+- The calculator treats commas in `max(1,200)` as argument separators. For grouped numbers,
+  add a space after the argument separator as in `max(1,000, 2,500)` or use `max(1_000,2_500)`.
 - **Picking a project back up:** a repo shows its branch, uncommitted changes, commits to push
   or pull and the last commit, then its README. Point `notes` in settings at a notes folder (an
   Obsidian vault works) and any repo or folder whose note names it in front matter
@@ -95,6 +102,14 @@ Changes apply the next time it opens.
   hotkeys and tray icon on its own thread.
 - A CLI for testing ranking: `slothsearch query devduck`,
   `slothsearch typing devduck` (replays keystrokes through the worker), `slothsearch wins`.
+
+## Windows checks
+
+Run `cargo test --locked` for the regular suite. Tests use a separate profile under
+`target`. To check Everything on a machine where it is installed and running, use
+`cargo test --locked everything_is_found -- --ignored` and
+`cargo test --locked a_running_everything -- --ignored`. Running all ignored tests also
+moves a test file to the Recycle Bin.
 
 ## Brand
 

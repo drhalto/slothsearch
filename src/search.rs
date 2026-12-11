@@ -14,8 +14,8 @@ use crate::commands::{COMMANDS, Command, Run};
 use crate::config::Config;
 use crate::everything::{self, Error, Hit, Results, Search};
 use crate::explorer::Scope;
-use crate::filters::{self, Filter, Kind as FilterKind};
 use crate::favorites::Favorites;
+use crate::filters::{self, Filter, Kind as FilterKind};
 use crate::history::History;
 use crate::model::{Icon, IconKey, Item, Kind, Section, Target, glyph};
 use crate::projects::Project;
@@ -29,13 +29,37 @@ const PROJECT_WEIGHT: f32 = 9.0;
 const WINDOW_WEIGHT: f32 = 4.0;
 const FILE_WEIGHT: f32 = -10.0;
 
+use std::collections::HashMap;
+
+struct Prepared {
+    query: String,
+    atoms: Vec<Vec<char>>,
+    pattern: Pattern,
+    len: usize,
+}
+
+impl Prepared {
+    fn new(query: &str) -> Self {
+        Self {
+            query: query.into(),
+            atoms: query.split_whitespace().map(lower_chars).collect(),
+            pattern: Pattern::parse(query, CaseMatching::Ignore, Normalization::Smart),
+            len: query.chars().filter(|c| !c.is_whitespace()).count().max(1),
+        }
+    }
+}
+
 pub struct Engine {
     pub cfg: Config,
-    pub apps: Vec<App>,
+    apps: Vec<App>,
+    by_id: HashMap<String, usize>,
+    by_exe: HashMap<String, Vec<usize>>,
+    prepared: Prepared,
     pub projects: Vec<Project>,
     pub wins: Vec<Win>,
     pub history: History,
     pub favorites: Favorites,
+    pub missing: std::collections::HashSet<String>,
     matcher: Matcher,
     home_lower: String,
 }
@@ -81,10 +105,32 @@ pub fn as_url(q: &str, local_domains: &[String]) -> Option<String> {
         None => (authority, None),
     };
     let tld = host.rsplit('.').next()?.to_ascii_lowercase();
-    let labels_ok = host.split('.').count() >= 2 && host.split('.').all(|l| !l.is_empty() && l.chars().all(|c| c.is_ascii_alphanumeric() || c == '-'));
+    let labels_ok =
+        host.split('.').count() >= 2 && host.split('.').all(|l| !l.is_empty() && l.chars().all(|c| c.is_ascii_alphanumeric() || c == '-'));
     let known = matches!(
         tld.as_str(),
-        "com" | "org" | "net" | "io" | "dev" | "ai" | "app" | "edu" | "gov" | "us" | "co" | "me" | "so" | "sh" | "gg" | "tv" | "xyz" | "info" | "uk" | "de" | "ca" | "local"
+        "com"
+            | "org"
+            | "net"
+            | "io"
+            | "dev"
+            | "ai"
+            | "app"
+            | "edu"
+            | "gov"
+            | "us"
+            | "co"
+            | "me"
+            | "so"
+            | "sh"
+            | "gg"
+            | "tv"
+            | "xyz"
+            | "info"
+            | "uk"
+            | "de"
+            | "ca"
+            | "local"
     );
     if labels_ok && local_domains.iter().any(|d| d.trim_start_matches('.').eq_ignore_ascii_case(&tld)) {
         return Some(format!("http://{q}"));
@@ -110,7 +156,7 @@ fn is_explicit_url(q: &str) -> bool {
 
 /// A bare `name.ending` that `as_url` reads as an address but could just as well be a
 /// file: no scheme, path or port, and not one of the endings nobody names files with.
-fn looks_like_file_name(q: &str, local_domains: &[String]) -> bool {
+pub fn looks_like_file_name(q: &str, local_domains: &[String]) -> bool {
     let q = q.trim();
     let Some((_, ending)) = q.rsplit_once('.') else { return false };
     let ending_l = ending.to_ascii_lowercase();
@@ -184,18 +230,37 @@ impl Engine {
         Engine {
             cfg,
             apps: Vec::new(),
+            by_id: HashMap::new(),
+            by_exe: HashMap::new(),
+            prepared: Prepared::new(""),
             projects: Vec::new(),
             wins: Vec::new(),
             history,
             favorites: Favorites::load(),
+            missing: Default::default(),
             matcher: Matcher::new(nucleo_matcher::Config::DEFAULT),
             home_lower: home().to_lowercase(),
         }
     }
 
+    pub fn set_apps(&mut self, apps: Vec<App>) {
+        self.by_id.clear();
+        self.by_exe.clear();
+        for (i, app) in apps.iter().enumerate() {
+            self.by_id.entry(app.id.to_ascii_lowercase()).or_insert(i);
+            if let Some(exe) = &app.target {
+                self.by_exe.entry(exe.to_lowercase()).or_default().push(i);
+            }
+        }
+        self.apps = apps;
+    }
+
     /// How well `q` matches `text`: a 0-100 score and the matched character positions.
     pub fn score_text(&mut self, q: &str, text: &str) -> Option<(f32, Vec<u32>)> {
-        let atoms: Vec<Vec<char>> = q.split_whitespace().map(lower_chars).collect();
+        if self.prepared.query != q {
+            self.prepared = Prepared::new(q);
+        }
+        let atoms = &self.prepared.atoms;
         if atoms.is_empty() {
             return None;
         }
@@ -239,7 +304,7 @@ impl Engine {
             // Every word of the search starts a word (or at least appears) in the text.
             let mut hl = Vec::new();
             let mut all_word_starts = true;
-            for a in &atoms {
+            for a in atoms {
                 if let Some(&s) = starts.iter().find(|&&s| t[s..].starts_with(a)) {
                     hl.extend(s as u32..(s + a.len()) as u32);
                 } else if let Some(i) = find(&t, a, 0) {
@@ -257,13 +322,13 @@ impl Engine {
             }
         }
 
-        let pattern = Pattern::parse(q, CaseMatching::Ignore, Normalization::Smart);
+        let pattern = &self.prepared.pattern;
         let mut buf = Vec::new();
         let mut hl = Vec::new();
         let raw = pattern.indices(Utf32Str::new(text, &mut buf), &mut self.matcher, &mut hl)?;
         hl.sort_unstable();
         hl.dedup();
-        let qlen = q.chars().filter(|c| !c.is_whitespace()).count().max(1);
+        let qlen = self.prepared.len;
         let quality = (raw as f32 / (qlen as f32 * 20.0)).clamp(0.0, 1.0);
         // Scattered fuzzy matches only count when they're reasonably tight: letters
         // strewn across a long window title aren't a match.
@@ -301,9 +366,7 @@ impl Engine {
             {
                 continue;
             }
-            let plain = frag.contains('\\')
-                && !frag.contains(['?', '|', '<', '>'])
-                && !frag.char_indices().any(|(i, c)| c == ':' && i != 1);
+            let plain = frag.contains('\\') && !frag.contains(['?', '|', '<', '>']) && !frag.char_indices().any(|(i, c)| c == ':' && i != 1);
             if plain { local.push(frag) } else { remote.push(e.clone()) }
         }
         (local, remote.join(" "))
@@ -425,13 +488,35 @@ impl Engine {
             let ext = extension(&hit.name);
             if matches!(
                 ext.as_str(),
-                "dll" | "pdb" | "pyc" | "pyd" | "obj" | "o" | "lib" | "a" | "tmp" | "cache" | "map" | "sys" | "mui" | "cat"
-                    | "manifest" | "etl" | "rlib" | "rmeta" | "d" | "tlog" | "ilk" | "exp" | "idx" | "pack"
+                "dll"
+                    | "pdb"
+                    | "pyc"
+                    | "pyd"
+                    | "obj"
+                    | "o"
+                    | "lib"
+                    | "a"
+                    | "tmp"
+                    | "cache"
+                    | "map"
+                    | "sys"
+                    | "mui"
+                    | "cat"
+                    | "manifest"
+                    | "etl"
+                    | "rlib"
+                    | "rmeta"
+                    | "d"
+                    | "tlog"
+                    | "ilk"
+                    | "exp"
+                    | "idx"
+                    | "pack"
             ) {
                 score -= 18.0;
             }
         }
-        item.score = score + self.history.boost(&item, q);
+        item.score = if raw_order { score } else { score + self.history.boost(&item, q) };
         Some(item)
     }
 
@@ -441,20 +526,13 @@ impl Engine {
     fn app_items(&mut self, q: &str) -> Vec<Item> {
         let mut out = Vec::new();
         let apps = std::mem::take(&mut self.apps);
-        // Browser web apps all point at chrome.exe/msedge.exe; an exe shared like that
-        // says nothing about which app you mean.
-        let mut exe_count: std::collections::HashMap<String, usize> = std::collections::HashMap::new();
-        for a in &apps {
-            if let Some(t) = &a.target {
-                *exe_count.entry(t.to_lowercase()).or_default() += 1;
-            }
-        }
+        // Shared executables (e.g. browser apps) are not useful search terms.
         for app in &apps {
             let by_name = self.score_text(q, &app.name);
             let by_exe = app
                 .target
                 .as_deref()
-                .filter(|t| exe_count.get(&t.to_lowercase()).copied().unwrap_or(0) == 1 && by_name.is_none())
+                .filter(|t| by_name.is_none() && self.by_exe.get(&t.to_lowercase()).is_some_and(|v| v.len() == 1))
                 .filter(|t| extension(t) == "exe")
                 .and_then(|t| std::path::Path::new(t).file_stem().map(|s| s.to_string_lossy().into_owned()))
                 .and_then(|stem| self.score_text(q, &stem))
@@ -484,17 +562,17 @@ impl Engine {
     /// A friendly app name for a window: the Store app by AUMID, else the Start-menu app
     /// for its exe (preferring one named like the process), else the process name.
     fn app_name_for(&self, w: &Win) -> String {
-        if let Some(a) = w.aumid.as_deref().and_then(|id| self.apps.iter().find(|a| a.id.eq_ignore_ascii_case(id))) {
+        if let Some(a) = w.aumid.as_deref().and_then(|id| self.by_id.get(&id.to_ascii_lowercase()).map(|&i| &self.apps[i])) {
             return a.name.clone();
         }
         let proc_l = w.process.to_lowercase();
-        let same_exe: Vec<&App> =
-            self.apps.iter().filter(|a| a.target.as_deref().is_some_and(|t| t.eq_ignore_ascii_case(&w.exe))).collect();
-        if let Some(a) = same_exe.iter().find(|a| a.name.to_lowercase().contains(&proc_l)) {
-            return a.name.clone();
-        }
-        if same_exe.len() == 1 {
-            return same_exe[0].name.clone();
+        if let Some(indices) = self.by_exe.get(&w.exe.to_lowercase()) {
+            if let Some(&i) = indices.iter().find(|&&i| self.apps[i].name.to_lowercase().contains(&proc_l)) {
+                return self.apps[i].name.clone();
+            }
+            if let [i] = indices.as_slice() {
+                return self.apps[*i].name.clone();
+            }
         }
         let mut name = w.process.clone();
         if let Some(f) = name.get_mut(0..1) {
@@ -507,7 +585,7 @@ impl Engine {
         // Store apps are hosted by ApplicationFrameHost, so their icon comes from the
         // AUMID; anything else (Chrome profiles set made-up AUMIDs) uses its exe.
         let icon = match &w.aumid {
-            Some(id) if self.apps.iter().any(|a| a.id.eq_ignore_ascii_case(id)) => IconKey::App(id.clone()),
+            Some(id) if self.by_id.contains_key(&id.to_ascii_lowercase()) => IconKey::App(id.clone()),
             _ => IconKey::Path(w.exe.clone()),
         };
         Item::new(
@@ -560,13 +638,8 @@ impl Engine {
         let mut out = Vec::new();
         for c in COMMANDS {
             let by_name = self.score_text(q, c.name);
-            let by_kw = c
-                .keywords
-                .split(' ')
-                .filter_map(|k| self.score_text(q, k))
-                .map(|(s, _)| s - 8.0)
-                .max_by(f32::total_cmp)
-                .map(|s| (s, Vec::new()));
+            let by_kw =
+                c.keywords.split(' ').filter_map(|k| self.score_text(q, k)).map(|(s, _)| s - 8.0).max_by(f32::total_cmp).map(|s| (s, Vec::new()));
             let Some((score, hl)) = [by_name, by_kw].into_iter().flatten().max_by(|a, b| a.0.total_cmp(&b.0)) else {
                 continue;
             };
@@ -584,8 +657,8 @@ impl Engine {
     /// The empty search box: your favorites, then the last five things you opened.
     pub fn home_sections(&self) -> Vec<Section> {
         let still_there = |t: &Target| match t {
-            Target::Path { path, .. } | Target::Project { path } => std::path::Path::new(path).exists(),
-            Target::App { id, .. } => self.apps.is_empty() || self.apps.iter().any(|a| &a.id == id),
+            Target::Path { path, .. } | Target::Project { path } => !self.missing.contains(path),
+            Target::App { id, .. } => self.apps.is_empty() || self.by_id.contains_key(&id.to_ascii_lowercase()),
             _ => true,
         };
         let favorites: Vec<Item> = self
@@ -649,21 +722,29 @@ impl Engine {
 
     /// Files and folders only, in one list: searching inside an Explorer folder, or with a
     /// file-type filter. An empty search lists the most recently changed first.
-    fn file_sections(&mut self, q: &str, scope: Option<&Scope>, hits: &[Hit], title: String, more: &str, files: &[Result<Results, Error>]) -> Vec<Section> {
+    fn file_sections(
+        &mut self,
+        q: &str,
+        scope: Option<&Scope>,
+        hits: &[Hit],
+        title: String,
+        more: &str,
+        files: &[Result<Results, Error>],
+    ) -> Vec<Section> {
         let raw = q.is_empty() || is_everything_syntax(q);
         let mut items: Vec<Item> = hits.iter().enumerate().filter_map(|(i, h)| self.file_item(q, h, i, raw)).collect();
         if let Some(s) = scope {
             for it in &mut items {
                 // Show paths relative to the Explorer folder.
                 if let Target::Path { path, .. } = &it.target {
-                    let rel = crate::util::strip_path_prefix(parent(path), &s.path)
-                        .unwrap_or("")
-                        .trim_start_matches(['\\', '/']);
+                    let rel = crate::util::strip_path_prefix(parent(path), &s.path).unwrap_or("").trim_start_matches(['\\', '/']);
                     it.subtitle = rel.to_string();
                 }
             }
         }
-        sort_desc(&mut items);
+        if !raw {
+            sort_desc(&mut items);
+        }
         items.truncate(60);
         let mut out = Vec::new();
         if !items.is_empty() {
@@ -713,11 +794,12 @@ impl Engine {
         let mut hits = merge_hits(files);
         hits.retain(|h| {
             !Self::excluded(&local_excl, h)
-                && scope.is_none_or(|s| {
-                    crate::util::strip_path_prefix(&h.path(), &s.path).is_some_and(|rest| !rest.is_empty())
-                })
+                && scope.is_none_or(|s| crate::util::strip_path_prefix(&h.path(), &s.path).is_some_and(|rest| !rest.is_empty()))
                 && filter.is_none_or(|f| match &f.kind {
-                    FilterKind::Ext(exts) => !h.folder && exts.split(';').any(|e| e.eq_ignore_ascii_case(&extension(&h.name))),
+                    FilterKind::Ext(exts) => {
+                        let ext = extension(&h.name);
+                        !h.folder && exts.split(';').any(|e| e.eq_ignore_ascii_case(&ext))
+                    }
                     FilterKind::AnyFile => !h.folder,
                     FilterKind::Folder => h.folder,
                     _ => false,
@@ -897,15 +979,11 @@ fn wild_contains(hay: &str, pat: &str) -> bool {
     from(hay, &pieces, false)
 }
 
-/// The search text minus Everything operators, for scoring names.
 /// The search as Everything should read it. A word ending in a colon ("re: invoice")
 /// would be taken for a function with nothing after it and match no file, and no file
 /// name holds a colon anyway, so those colons go. Drives ("C:") keep theirs.
 fn for_everything(q: &str) -> String {
-    q.split_whitespace()
-        .map(|t| if t.len() > 2 && !t.contains('"') { t.trim_end_matches(':') } else { t })
-        .collect::<Vec<_>>()
-        .join(" ")
+    q.split_whitespace().map(|t| if t.len() > 2 && !t.contains('"') { t.trim_end_matches(':') } else { t }).collect::<Vec<_>>().join(" ")
 }
 
 /// The straight apostrophe and the curly one Word and macOS put in file names.
@@ -979,13 +1057,7 @@ pub fn icon_for(t: &Target) -> Icon {
 }
 
 pub fn app_item(app: &App) -> Item {
-    Item::new(
-        Kind::App,
-        app.name.clone(),
-        "",
-        Icon::Shell(IconKey::App(app.id.clone())),
-        Target::App { id: app.id.clone(), exe: app.target.clone() },
-    )
+    Item::new(Kind::App, app.name.clone(), "", Icon::Shell(IconKey::App(app.id.clone())), Target::App { id: app.id.clone(), exe: app.target.clone() })
 }
 
 pub fn project_item(p: &Project) -> Item {
@@ -1010,6 +1082,24 @@ mod tests {
 
     fn engine() -> Engine {
         Engine::new(Config::default(), History::default())
+    }
+
+    #[test]
+    fn ordered_file_searches_ignore_pick_history() {
+        let mut e = engine();
+        let hits = ["new.pdf", "old.pdf"].map(|name| Hit { name: name.into(), dir: r"C:\Docs".into(), folder: false, size: None, modified: None });
+        let path = crate::util::data_dir().join("ordered-search.json");
+        e.history.storage = crate::util::JsonFile::load::<History>(path.clone()).1;
+        let old = e.file_item("old", &hits[1], 1, false).unwrap();
+        e.history.record(&old, "").unwrap();
+        std::fs::remove_file(path).unwrap();
+        let results = [Ok(Results { total: 2, hits: hits.into() })];
+        let pdf = filters::lookup("pdf").unwrap();
+        for (q, filter) in [("", Some(&pdf)), ("ext:pdf", None)] {
+            let sections = e.sections(q, None, filter, &results);
+            let names: Vec<_> = sections.iter().flat_map(|s| &s.items).filter(|i| i.kind == Kind::File).map(|i| i.title.as_str()).collect();
+            assert_eq!(names, ["new.pdf", "old.pdf"]);
+        }
     }
 
     #[test]
@@ -1079,9 +1169,10 @@ mod tests {
         let mut e = engine();
         e.cfg.exclude = vec![r#"!"C:\Users\Reviewer\Desktop\*-main\""#.into()];
         let scope = Scope { path: r"C:\Users\Reviewer\Desktop\example-main".into(), frame: 1, tab: 2 };
-        let results = vec![Ok(Results { total: 1, hits: vec![Hit {
-            name: "invoice.pdf".into(), dir: scope.path.clone(), folder: false, size: None, modified: None,
-        }] })];
+        let results = vec![Ok(Results {
+            total: 1,
+            hits: vec![Hit { name: "invoice.pdf".into(), dir: scope.path.clone(), folder: false, size: None, modified: None }],
+        })];
         let scoped = e.sections("invoice", Some(&scope), None, &results);
         assert!(scoped.iter().flat_map(|s| &s.items).any(|i| i.kind == Kind::File));
         let global = e.sections("invoice", None, None, &results);
@@ -1091,15 +1182,16 @@ mod tests {
     #[test]
     fn stale_file_hits_must_match_current_filter_and_scope() {
         let mut e = engine();
-        let hit = |name: &str, dir: &str, folder: bool| Hit {
-            name: name.into(), dir: dir.into(), folder, size: None, modified: None,
-        };
-        let results = vec![Ok(Results { total: 4, hits: vec![
-            hit("invoice.PDF", r"C:\Docs", false),
-            hit("invoice.txt", r"C:\Docs", false),
-            hit("invoice-folder.pdf", r"C:\Docs", true),
-            hit("invoice.pdf", r"C:\Docs2", false),
-        ] })];
+        let hit = |name: &str, dir: &str, folder: bool| Hit { name: name.into(), dir: dir.into(), folder, size: None, modified: None };
+        let results = vec![Ok(Results {
+            total: 4,
+            hits: vec![
+                hit("invoice.PDF", r"C:\Docs", false),
+                hit("invoice.txt", r"C:\Docs", false),
+                hit("invoice-folder.pdf", r"C:\Docs", true),
+                hit("invoice.pdf", r"C:\Docs2", false),
+            ],
+        })];
         let scope = Scope { path: r"c:\docs\".into(), frame: 1, tab: 2 };
         let pdf = filters::lookup("pdf").unwrap();
         let sections = e.sections("invoice", Some(&scope), Some(&pdf), &results);

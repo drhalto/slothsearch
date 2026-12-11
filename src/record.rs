@@ -108,8 +108,13 @@ fn run(area: RECT, w: i32, h: i32, path: &std::path::Path) -> Result<(), String>
 
     let (s, mon) = overlay::scale_at(POINT { x: area.left, y: area.top }, POINT::default());
     BAR.with(|b| *b.borrow_mut() = Some(Bar { started: Instant::now(), stop: false, hot: false, s }));
+    let Some(bar) = (unsafe { bar_window(mon, s) }) else {
+        BAR.with(|b| b.borrow_mut().take());
+        let _ = unsafe { writer.Finalize() };
+        ACTIVE.store(false, Ordering::SeqCst);
+        return Err("Couldn't create the Stop button. Recording cancelled".into());
+    };
     let border = unsafe { frame_window(area) };
-    let bar = unsafe { bar_window(mon, s) };
 
     let screen = unsafe { GetDC(None) };
     let t0 = Instant::now();
@@ -128,9 +133,7 @@ fn run(area: RECT, w: i32, h: i32, path: &std::path::Path) -> Result<(), String>
             break;
         }
         let elapsed = t0.elapsed();
-        if let Some(bar) = bar
-            && elapsed.as_secs() != shown_secs
-        {
+        if elapsed.as_secs() != shown_secs {
             shown_secs = elapsed.as_secs();
             unsafe {
                 let _ = InvalidateRect(Some(bar), None, false);
@@ -153,7 +156,7 @@ fn run(area: RECT, w: i32, h: i32, path: &std::path::Path) -> Result<(), String>
     }
     unsafe {
         ReleaseDC(None, screen);
-        for hwnd in [border, bar].into_iter().flatten() {
+        for hwnd in [border, Some(bar)].into_iter().flatten() {
             let _ = DestroyWindow(hwnd);
         }
     }
@@ -362,20 +365,30 @@ unsafe fn bar_window(mon: RECT, s: f32) -> Option<HWND> {
 
 unsafe extern "system" fn bar_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
     let point = |lp: LPARAM| POINT { x: (lp.0 & 0xFFFF) as i16 as i32, y: ((lp.0 >> 16) & 0xFFFF) as i16 as i32 };
-    let on_stop = |pt: POINT| BAR.with(|b| b.borrow().as_ref().is_some_and(|b| {
-        let r = bar_parts(b.s).2;
-        pt.x >= r.left && pt.x < r.right && pt.y >= r.top && pt.y < r.bottom
-    }));
+    let on_stop = |pt: POINT| {
+        BAR.with(|b| {
+            b.borrow().as_ref().is_some_and(|b| {
+                let r = bar_parts(b.s).2;
+                pt.x >= r.left && pt.x < r.right && pt.y >= r.top && pt.y < r.bottom
+            })
+        })
+    };
     unsafe {
         match msg {
+            WM_DESTROY => {
+                BAR.with(|b| b.borrow_mut().take());
+                LRESULT(0)
+            }
             WM_MOUSEACTIVATE => LRESULT(MA_NOACTIVATE as isize),
             WM_ERASEBKGND => LRESULT(1),
             WM_PAINT => {
-                overlay::paint(hwnd, |dc, _| BAR.with(|b| {
-                    if let Some(b) = b.borrow().as_ref() {
-                        draw_bar(hwnd, dc, b);
-                    }
-                }));
+                overlay::paint(hwnd, |dc, _| {
+                    BAR.with(|b| {
+                        if let Some(b) = b.borrow().as_ref() {
+                            draw_bar(hwnd, dc, b);
+                        }
+                    })
+                });
                 LRESULT(0)
             }
             WM_MOUSEMOVE => {

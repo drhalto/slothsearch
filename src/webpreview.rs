@@ -8,7 +8,7 @@
 
 use std::io::Read;
 use std::num::NonZeroIsize;
-use std::sync::{Arc, Mutex};
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use raw_window_handle::{HandleError, HasWindowHandle, RawWindowHandle, Win32WindowHandle, WindowHandle};
@@ -24,18 +24,19 @@ pub enum Source {
     /// An .html/.htm/.svg/.pdf file, shown as is.
     File(String),
     /// A Markdown file, rendered to HTML first.
-    Markdown(String),
+    Markdown(String, Option<u64>),
     /// A web address.
     Url(String),
     /// A repo's card (git, its note, the README). A new Arc means new content.
     Card(Arc<Card>),
+    Rendered(Arc<TempPage>),
 }
 
 impl Source {
-    pub fn for_path(path: &str) -> Option<Source> {
+    pub fn for_path(path: &str, modified: Option<u64>) -> Option<Source> {
         match extension(path).as_str() {
             "html" | "htm" | "xhtml" | "svg" | "pdf" => Some(Source::File(path.to_string())),
-            "md" | "markdown" | "mdx" => Some(Source::Markdown(path.to_string())),
+            "md" | "markdown" | "mdx" => Some(Source::Markdown(path.to_string(), modified)),
             _ => None,
         }
     }
@@ -63,11 +64,7 @@ pub struct WebPreview {
     visible: bool,
     active_scripted: Option<bool>,
     last_bounds: Option<[i32; 4]>,
-    gen: u64,
     hidden_at: Instant,
-    /// Where the preview is in the window, for telling a click on a link from a page
-    /// that sends itself somewhere.
-    pane: Arc<Mutex<[i32; 4]>>,
     /// Set when creating a webview failed (no WebView2 runtime): stop trying.
     pub broken: bool,
 }
@@ -86,18 +83,56 @@ fn file_url(path: &str) -> String {
     s
 }
 
-/// Whether the mouse pointer is over the rectangle `px` (x, y, w, h) of window `hwnd`.
-fn pointer_in(hwnd: isize, px: [i32; 4]) -> bool {
-    use windows::Win32::Foundation::POINT;
-    use windows::Win32::Graphics::Gdi::ScreenToClient;
-    use windows::Win32::UI::WindowsAndMessaging::GetCursorPos;
-    let mut pt = POINT::default();
+/// Install the policy before loading any local document. A navigation handler
+/// alone cannot block images, stylesheets and subframes.
+fn restrict_files(view: &WebView) -> windows::core::Result<()> {
+    use webview2_com::Microsoft::Web::WebView2::Win32::COREWEBVIEW2_WEB_RESOURCE_CONTEXT_ALL;
+    use webview2_com::{NavigationStartingEventHandler, WebResourceRequestedEventHandler, take_pwstr};
+    use windows::core::{BOOL, PWSTR, w};
+    use wry::WebViewExtWindows;
+
     unsafe {
-        if GetCursorPos(&mut pt).is_err() || !ScreenToClient(crate::wins::hwnd(hwnd), &mut pt).as_bool() {
-            return false;
-        }
+        let core = view.controller().CoreWebView2()?;
+        let mut token = 0;
+        let denied = view.environment().CreateWebResourceResponse(None, 403, w!("Blocked"), w!(""))?;
+        core.AddWebResourceRequestedFilter(w!("*"), COREWEBVIEW2_WEB_RESOURCE_CONTEXT_ALL)?;
+        core.add_WebResourceRequested(
+            &WebResourceRequestedEventHandler::create(Box::new(move |_, args| {
+                if let Some(args) = args {
+                    let mut uri = PWSTR::null();
+                    args.Request()?.Uri(&mut uri)?;
+                    if classify_file_nav(&take_pwstr(uri)) != NavAction::AllowInPlace {
+                        args.SetResponse(&denied)?;
+                    }
+                }
+                Ok(())
+            })),
+            &mut token,
+        )?;
+        core.add_NavigationStarting(
+            &NavigationStartingEventHandler::create(Box::new(|_, args| {
+                if let Some(args) = args {
+                    let mut uri = PWSTR::null();
+                    args.Uri(&mut uri)?;
+                    let url = take_pwstr(uri);
+                    let action = classify_file_nav(&url);
+                    args.SetCancel(action != NavAction::AllowInPlace)?;
+                    if action == NavAction::OpenExternal {
+                        let mut user = BOOL::default();
+                        let mut redirect = BOOL::default();
+                        args.IsUserInitiated(&mut user)?;
+                        args.IsRedirected(&mut redirect)?;
+                        if user.as_bool() && !redirect.as_bool() {
+                            std::thread::spawn(move || crate::launch::shell(None, &url, None));
+                        }
+                    }
+                }
+                Ok(())
+            })),
+            &mut token,
+        )?;
     }
-    pt.x >= px[0] && pt.x < px[0] + px[2] && pt.y >= px[1] && pt.y < px[1] + px[3]
+    Ok(())
 }
 
 /// Whether a navigation inside the unscripted file/card WebView is safe to allow in-place
@@ -111,7 +146,8 @@ enum NavAction {
 
 fn classify_file_nav(url: &str) -> NavAction {
     let lower = url.to_ascii_lowercase();
-    if lower.starts_with("file://") || lower.starts_with("about:") || lower.starts_with("data:") {
+    let local = lower.strip_prefix("file:///").is_some_and(|p| p.get(1..3) == Some(":/") && crate::util::is_local_drive(p));
+    if local || lower.starts_with("about:") || lower.starts_with("data:") {
         NavAction::AllowInPlace
     } else if lower.starts_with("http://") || lower.starts_with("https://") {
         NavAction::OpenExternal
@@ -121,10 +157,7 @@ fn classify_file_nav(url: &str) -> NavAction {
 }
 
 fn bounds(px: [i32; 4]) -> Rect {
-    Rect {
-        position: PhysicalPosition::new(px[0], px[1]).into(),
-        size: PhysicalSize::new(px[2].max(1) as u32, px[3].max(1) as u32).into(),
-    }
+    Rect { position: PhysicalPosition::new(px[0], px[1]).into(), size: PhysicalSize::new(px[2].max(1) as u32, px[3].max(1) as u32).into() }
 }
 
 impl WebPreview {
@@ -139,9 +172,7 @@ impl WebPreview {
             visible: false,
             active_scripted: None,
             last_bounds: None,
-            gen: 0,
             hidden_at: Instant::now(),
-            pane: Arc::new(Mutex::new([0; 4])),
             broken: false,
         }
     }
@@ -162,33 +193,17 @@ impl WebPreview {
                 .with_focused(false)
                 .with_html("<html><body></body></html>");
             if !scripted {
-                // A file or card stays what it is: links to the web open in your browser
-                // when you click them, and are refused when the page goes there by itself.
-                let (hwnd, pane) = (self.parent.0, self.pane.clone());
-                b = b.with_javascript_disabled().with_navigation_handler(move |url| {
-                    if !(url.starts_with("http://") || url.starts_with("https://")) {
-                        return true;
-                b = b.with_javascript_disabled().with_navigation_handler(move |url| match classify_file_nav(&url) {
-                    NavAction::AllowInPlace => true,
-                    NavAction::OpenExternal => {
-                        if pointer_in(hwnd, *pane.lock().unwrap_or_else(|e| e.into_inner())) {
-                            crate::launch::shell(None, &url, None);
-                        }
-                        false
-                    }
-                    if pointer_in(hwnd, *pane.lock().unwrap_or_else(|e| e.into_inner())) {
-                        crate::launch::shell(None, &url, None);
-                    }
-                    false
-                    NavAction::Block => false,
-                });
+                b = b.with_javascript_disabled();
             }
             match b.build_as_child(&self.parent) {
                 Ok(v) => {
                     if scripted {
                         self.web = Some(v);
-                    } else {
+                    } else if restrict_files(&v).is_ok() {
                         self.files = Some(v);
+                    } else {
+                        self.broken = true;
+                        return;
                     }
                 }
                 Err(_) => {
@@ -201,31 +216,20 @@ impl WebPreview {
         let bounds_changed = switched || self.last_bounds != Some(px);
         // Only one of the two is ever on screen.
         let (active, other) = if scripted { (&self.web, &self.files) } else { (&self.files, &self.web) };
-        if let Some(o) = other {
-        if switched
-            && let Some(o) = other
-        {
+        if switched && let Some(o) = other {
             let _ = o.set_visible(false);
         }
         let Some(view) = active else { return };
-        let _ = view.set_bounds(bounds(px));
-        *self.pane.lock().unwrap_or_else(|e| e.into_inner()) = px;
         if bounds_changed {
             let _ = view.set_bounds(bounds(px));
-            *self.pane.lock().unwrap_or_else(|e| e.into_inner()) = px;
             self.last_bounds = Some(px);
         }
         if self.loaded.as_ref() != Some(src) {
-            let slot = self.gen & 1;
-            self.gen = self.gen.wrapping_add(1);
             let ok = match src {
                 Source::File(p) => view.load_url(&file_url(p)).is_ok(),
                 Source::Url(u) => view.load_url(u).is_ok(),
-                Source::Markdown(p) => render_markdown(p, dark).is_some_and(|page| view.load_url(&file_url(&page)).is_ok()),
-                Source::Card(c) => write_page("card.html", &page(&to_html(&c.markdown), &c.folder, dark))
-                Source::Markdown(p) => render_markdown(p, dark, slot).is_some_and(|page| view.load_url(&file_url(&page)).is_ok()),
-                Source::Card(c) => write_page(&format!("card-{slot}.html"), &page(&to_html(&c.markdown), &c.folder, dark))
-                    .is_some_and(|page| view.load_url(&file_url(&page)).is_ok()),
+                Source::Rendered(p) => view.load_url(&file_url(&p.0.to_string_lossy())).is_ok(),
+                Source::Markdown(..) | Source::Card(_) => false, // Prepared on the preview worker.
             };
             if !ok {
                 // Don't leave the last page showing under this row's caption.
@@ -233,8 +237,6 @@ impl WebPreview {
             }
             self.loaded = Some(src.clone());
         }
-        let _ = view.set_visible(true);
-        self.visible = true;
         if !self.visible || switched {
             let _ = view.set_visible(true);
             self.visible = true;
@@ -249,6 +251,9 @@ impl WebPreview {
             }
             self.visible = false;
             self.active_scripted = None;
+            if matches!(self.loaded, Some(Source::Rendered(_))) {
+                self.loaded = None;
+            }
             self.hidden_at = Instant::now();
         }
     }
@@ -282,16 +287,58 @@ impl WebPreview {
     }
 }
 
-/// Renders a Markdown file to an HTML page in %TEMP% (so relative images still resolve)
-/// and returns that page's path.
-fn render_markdown(path: &str, dark: bool) -> Option<String> {
-fn render_markdown(path: &str, dark: bool, slot: u64) -> Option<String> {
-    let mut bytes = Vec::new();
-    std::fs::File::open(path).ok()?.take(2_000_000).read_to_end(&mut bytes).ok()?;
-    let text = String::from_utf8_lossy(&bytes);
-    // Obsidian/YAML front matter reads as noise in a preview.
-    write_page("markdown.html", &page(&to_html(without_front_matter(&text)), parent(path), dark))
-    write_page(&format!("markdown-{slot}.html"), &page(&to_html(without_front_matter(&text)), parent(path), dark))
+#[derive(Debug, PartialEq, Eq)]
+pub struct TempPage(std::path::PathBuf);
+
+impl Drop for TempPage {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_file(&self.0);
+    }
+}
+
+fn preview_dir() -> &'static std::path::Path {
+    static DIR: std::sync::OnceLock<std::path::PathBuf> = std::sync::OnceLock::new();
+    DIR.get_or_init(|| {
+        let stamp = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap_or_default().as_nanos();
+        std::env::temp_dir().join(format!("slothsearch-preview-{}-{stamp}", std::process::id()))
+    })
+}
+
+// Quit exits the process directly, bypassing Drop.
+pub fn cleanup() {
+    let dir = preview_dir();
+    if let Ok(entries) = std::fs::read_dir(dir) {
+        for entry in entries.flatten() {
+            let name = entry.file_name();
+            if name.to_string_lossy().strip_prefix("page-").and_then(|s| s.strip_suffix(".html")).is_some_and(|s| s.parse::<u64>().is_ok()) {
+                let _ = std::fs::remove_file(entry.path());
+            }
+        }
+        let _ = std::fs::remove_dir(dir);
+    }
+}
+
+pub fn render(source: &Source, dark: bool) -> Option<Source> {
+    use std::io::Write;
+    use std::sync::atomic::{AtomicU64, Ordering};
+    static NEXT: AtomicU64 = AtomicU64::new(0);
+    let html = match source {
+        Source::Markdown(path, _) => {
+            let mut bytes = Vec::new();
+            std::fs::File::open(path).ok()?.take(2_000_000).read_to_end(&mut bytes).ok()?;
+            let text = String::from_utf8_lossy(&bytes);
+            page(&to_html(without_front_matter(&text)), parent(path), dark)
+        }
+        Source::Card(c) => page(&to_html(&c.markdown), &c.folder, dark),
+        _ => return None,
+    };
+    let dir = preview_dir();
+    std::fs::create_dir_all(dir).ok()?;
+    let path = dir.join(format!("page-{}.html", NEXT.fetch_add(1, Ordering::Relaxed)));
+    let mut file = std::fs::File::create_new(&path).ok()?;
+    let temp = Arc::new(TempPage(path));
+    file.write_all(html.as_bytes()).ok()?;
+    Some(Source::Rendered(temp))
 }
 
 fn to_html(markdown: &str) -> String {
@@ -299,15 +346,6 @@ fn to_html(markdown: &str) -> String {
     let mut body = String::new();
     html::push_html(&mut body, Parser::new_ext(markdown, Options::all()));
     body
-}
-
-/// Writes a preview page to %TEMP% and returns its path.
-fn write_page(name: &str, page: &str) -> Option<String> {
-    let dir = std::env::temp_dir().join("slothsearch-preview");
-    let _ = std::fs::create_dir_all(&dir);
-    let out = dir.join(name);
-    std::fs::write(&out, page).ok()?;
-    Some(out.to_string_lossy().into_owned())
 }
 
 /// A whole page around `body`, styled like the launcher; relative links and images
@@ -318,10 +356,7 @@ fn page(body: &str, base: &str, dark: bool) -> String {
     } else {
         ("#1b1b1f", "#5e5e67", "#fbfbfd", "#efeff3", "#dcdce2", "#0b5cad", "#8a5100")
     };
-    let base = file_url(&format!("{}\\", base.trim_end_matches('\\')));
-    let base = file_url(&format!("{}\\", base.trim_end_matches('\\')))
-        .replace('&', "&amp;")
-        .replace('"', "&quot;");
+    let base = file_url(&format!("{}\\", base.trim_end_matches('\\'))).replace('&', "&amp;").replace('"', "&quot;");
     format!(
         r#"<!doctype html><html><head><meta charset="utf-8"><base href="{base}"><style>
 :root {{ color-scheme: {scheme}; }}
@@ -364,15 +399,30 @@ mod tests {
     use super::*;
 
     #[test]
+    fn card_files_live_only_while_referenced() {
+        let card = Source::Card(Arc::new(Card { folder: r"C:\Docs".into(), markdown: "# Test card".into(), branch: None, remote: None, note: None }));
+        let Source::Rendered(page) = render(&card, true).unwrap() else { panic!("expected a rendered card") };
+        let path = page.0.clone();
+        let loaded = page.clone();
+        drop(page);
+        assert!(std::fs::read_to_string(&path).unwrap().contains("Test card"));
+        drop(loaded);
+        assert!(!path.exists());
+        cleanup();
+    }
+
+    #[test]
     fn urls_and_sources() {
         assert_eq!(file_url(r"C:\a b\x#1.html"), "file:///C:/a%20b/x%231.html");
-        assert_eq!(Source::for_path(r"C:\x\README.md"), Some(Source::Markdown(r"C:\x\README.md".into())));
-        assert_eq!(Source::for_path(r"C:\x\a.HTML"), Some(Source::File(r"C:\x\a.HTML".into())));
-        assert_eq!(Source::for_path(r"C:\x\a.rs"), None);
+        assert_eq!(Source::for_path(r"C:\x\README.md", None), Some(Source::Markdown(r"C:\x\README.md".into(), None)));
+        assert_eq!(Source::for_path(r"C:\x\a.HTML", None), Some(Source::File(r"C:\x\a.HTML".into())));
+        assert_eq!(Source::for_path(r"C:\x\a.rs", None), None);
         assert_eq!(classify_file_nav("file:///C:/a.html"), NavAction::AllowInPlace);
         assert_eq!(classify_file_nav("https://example.com"), NavAction::OpenExternal);
         assert_eq!(classify_file_nav("ms-msdt:/id/test"), NavAction::Block);
         assert_eq!(classify_file_nav("shell:AppsFolder\\foo"), NavAction::Block);
+        assert_eq!(classify_file_nav("file://server/share/page.html"), NavAction::Block);
+        assert_eq!(classify_file_nav("file:////server/share"), NavAction::Block);
         let html = page("<p>hi</p>", r"C:\Work\R&D", true);
         assert!(html.contains(r#"<base href="file:///C:/Work/R&amp;D/">"#));
     }

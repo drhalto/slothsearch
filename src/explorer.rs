@@ -28,12 +28,10 @@ fn active_tab(frame: HWND) -> Option<HWND> {
 }
 
 /// The IShellBrowser behind the active tab of an Explorer frame.
-fn browser_for(frame: isize) -> Option<IShellBrowser> {
+fn browser_for(frame: isize, tab: Option<HWND>) -> Option<IShellBrowser> {
     unsafe {
         let windows: IShellWindows = CoCreateInstance(&ShellWindows, None, CLSCTX_ALL).ok()?;
-        let tab = active_tab(hwnd(frame));
         let count = windows.Count().ok()?;
-        let mut fallback = None;
         for i in 0..count {
             let Ok(disp) = windows.Item(&VARIANT::from(i)) else { continue };
             let Ok(web) = disp.cast::<IWebBrowser2>() else { continue };
@@ -45,10 +43,10 @@ fn browser_for(frame: isize) -> Option<IShellBrowser> {
             match (tab, browser.GetWindow()) {
                 (Some(t), Ok(w)) if w == t => return Some(browser),
                 (None, _) => return Some(browser),
-                _ => fallback = fallback.or(Some(browser)),
+                _ => continue,
             }
         }
-        fallback
+        None
     }
 }
 
@@ -58,7 +56,7 @@ pub fn current(frame: isize) -> Option<Scope> {
         return None;
     }
     unsafe {
-        let browser = browser_for(frame)?;
+        let browser = browser_for(frame, active_tab(hwnd(frame)))?;
         let tab = browser.GetWindow().map(|h| h.0 as isize).unwrap_or(0);
         let view = browser.QueryActiveShellView().ok()?;
         let folder_view = view.cast::<IFolderView>().ok()?;
@@ -73,7 +71,10 @@ pub fn current(frame: isize) -> Option<Scope> {
 /// Points the Explorer tab we were invoked from at `path`. False if that window is gone.
 pub fn navigate(scope: &Scope, path: &str) -> bool {
     unsafe {
-        let Some(browser) = browser_for(scope.frame) else { return false };
+        if scope.tab == 0 {
+            return false;
+        }
+        let Some(browser) = browser_for(scope.frame, Some(hwnd(scope.tab))) else { return false };
         let w = wide(path);
         let pidl = ILCreateFromPathW(PCWSTR(w.as_ptr()));
         if pidl.is_null() {

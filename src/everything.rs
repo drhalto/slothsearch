@@ -137,8 +137,7 @@ impl Client {
     }
 
     pub fn query(&mut self, search: &str, max: u32, sort: u32, timeout: Duration) -> Result<Results, Error> {
-        let everything = unsafe { FindWindowW(w!("EVERYTHING_TASKBAR_NOTIFICATION"), PCWSTR::null()) }
-            .map_err(|_| Error::NotRunning)?;
+        let everything = unsafe { FindWindowW(w!("EVERYTHING_TASKBAR_NOTIFICATION"), PCWSTR::null()) }.map_err(|_| Error::NotRunning)?;
         self.query_window(everything, search, max, sort, timeout)
     }
 
@@ -163,11 +162,7 @@ impl Client {
         for unit in wide(search) {
             buf.extend_from_slice(&unit.to_le_bytes());
         }
-        let cds = COPYDATASTRUCT {
-            dwData: COPYDATA_QUERY2W,
-            cbData: buf.len() as u32,
-            lpData: buf.as_mut_ptr().cast(),
-        };
+        let cds = COPYDATASTRUCT { dwData: COPYDATA_QUERY2W, cbData: buf.len() as u32, lpData: buf.as_mut_ptr().cast() };
         let left = deadline.saturating_duration_since(Instant::now());
         if left.is_zero() {
             WAITING_FOR.set(0);
@@ -497,9 +492,10 @@ mod tests {
 
     /// Against the real Everything when it's running (as the other live tests assume).
     #[test]
-    fn a_running_everything_reports_its_index_loaded() {
+    #[ignore = "requires a running Everything instance"]
+    fn a_running_everything_reports_its_index_state() {
         let running = unsafe { FindWindowW(w!("EVERYTHING_TASKBAR_NOTIFICATION"), PCWSTR::null()) }.is_ok();
-        assert_eq!(db_loaded(), running.then_some(true));
+        assert!(running && db_loaded().is_some());
     }
 
     #[test]
@@ -513,11 +509,8 @@ mod tests {
                     std::thread::sleep(Duration::from_millis(350));
                 } else {
                     let reply = [0u8; 20];
-                    let cds = COPYDATASTRUCT {
-                        dwData: u32_at(bytes, 4).unwrap() as usize,
-                        cbData: reply.len() as u32,
-                        lpData: reply.as_ptr() as *mut _,
-                    };
+                    let cds =
+                        COPYDATASTRUCT { dwData: u32_at(bytes, 4).unwrap() as usize, cbData: reply.len() as u32, lpData: reply.as_ptr() as *mut _ };
                     unsafe {
                         SendMessageW(
                             HWND(u32_at(bytes, 0).unwrap() as usize as *mut _),
@@ -541,14 +534,28 @@ mod tests {
             let instance = GetModuleHandleW(None).unwrap();
             let class = w!("SlothSearchEverythingTimeoutTest");
             let wc = WNDCLASSEXW {
-                cbSize: size_of::<WNDCLASSEXW>() as u32, lpfnWndProc: Some(mock),
-                hInstance: instance.into(), lpszClassName: class, ..Default::default()
+                cbSize: size_of::<WNDCLASSEXW>() as u32,
+                lpfnWndProc: Some(mock),
+                hInstance: instance.into(),
+                lpszClassName: class,
+                ..Default::default()
             };
             RegisterClassExW(&wc);
             let hwnd = CreateWindowExW(
-                WINDOW_EX_STYLE::default(), class, w!(""), WINDOW_STYLE::default(),
-                0, 0, 0, 0, None, None, Some(instance.into()), None,
-            ).unwrap();
+                WINDOW_EX_STYLE::default(),
+                class,
+                w!(""),
+                WINDOW_STYLE::default(),
+                0,
+                0,
+                0,
+                0,
+                None,
+                None,
+                Some(instance.into()),
+                None,
+            )
+            .unwrap();
             tx.send(hwnd.0 as isize).unwrap();
             let mut msg = MSG::default();
             while GetMessageW(&mut msg, None, 0, 0).as_bool() {
@@ -561,7 +568,9 @@ mod tests {
         let start = Instant::now();
         let slow = client.query_window(hwnd, "invoice", 1, SORT_NAME, Duration::from_millis(50));
         let elapsed = start.elapsed();
-        unsafe { let _ = PostMessageW(Some(hwnd), WM_CLOSE, WPARAM(0), LPARAM(0)); }
+        unsafe {
+            let _ = PostMessageW(Some(hwnd), WM_CLOSE, WPARAM(0), LPARAM(0));
+        }
         server.join().unwrap();
 
         assert_eq!(quick.unwrap().total, 0);

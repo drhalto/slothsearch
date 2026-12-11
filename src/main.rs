@@ -76,7 +76,7 @@ fn cli(cmd: &str, rest: &[String]) {
             let t = std::time::Instant::now();
             let (cfg, _) = config::load();
             let mut engine = search::Engine::new(cfg, history::History::load());
-            engine.apps = apps::enumerate();
+            engine.set_apps(apps::enumerate());
             let mut client = everything::Client::new().expect("everything client");
             engine.projects = projects::scan(&mut client);
             engine.wins = wins::list();
@@ -140,7 +140,8 @@ fn cli(cmd: &str, rest: &[String]) {
             });
             let start = std::time::Instant::now();
             let mut id = 0;
-            for n in 1..=text.len() {
+            for (i, ch) in text.char_indices() {
+                let n = i + ch.len_utf8();
                 id += 1;
                 let _ = worker.send(everything::Job::Search(everything::Request { id, searches: engine.searches(&text[..n], None, None) }));
                 std::thread::sleep(std::time::Duration::from_millis(40));

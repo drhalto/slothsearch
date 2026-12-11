@@ -23,6 +23,10 @@ pub struct Entry {
 
 #[derive(Default, Serialize, Deserialize)]
 pub struct History {
+    #[serde(skip)]
+    pub storage: crate::util::JsonFile,
+    #[serde(skip)]
+    pub save_error: Option<String>,
     entries: HashMap<String, Entry>,
 }
 
@@ -32,24 +36,33 @@ fn path() -> std::path::PathBuf {
 
 impl History {
     pub fn load() -> History {
-        let mut h: History = crate::util::load_json(&path());
+        let (mut h, storage) = crate::util::JsonFile::load::<Self>(path());
+        h.storage = storage;
         // Older versions remembered "Show all N matches in Everything" rows.
         h.entries.retain(|_, e| !matches!(&e.target, Target::Url { url } if url.starts_with("everything:")));
         h
     }
 
-    fn save(&self) {
-        let p = path();
-        let tmp = p.with_extension("json.tmp");
-        if let Ok(text) = serde_json::to_string(self)
-            && std::fs::write(&tmp, text).is_ok()
-        {
-            let _ = std::fs::rename(&tmp, &p);
-        }
+    fn save(&mut self) -> Result<(), String> {
+        let result = self.storage.save(self);
+        self.save_error = result.as_ref().err().cloned();
+        result
     }
 
-    pub fn record(&mut self, item: &Item, query: &str) {
-        let Some(key) = item.key() else { return };
+    pub fn clear(&mut self) -> Result<(), String> {
+        let old = std::mem::take(&mut self.entries);
+        if let Err(e) = self.save() {
+            self.entries = old;
+            return Err(e);
+        }
+        Ok(())
+    }
+
+    pub fn record(&mut self, item: &Item, query: &str) -> Result<(), String> {
+        let Some(key) = item.key() else { return Ok(()) };
+        if let Some(e) = &self.storage.error {
+            return Err(e.clone());
+        }
         let q = query.trim().to_lowercase();
         let subtitle = match &item.target {
             Target::Path { path, .. } => crate::util::tilde(crate::util::parent(path)),
@@ -87,19 +100,23 @@ impl History {
                 self.entries.remove(&k);
             }
         }
-        self.save();
+        self.save()
     }
 
     pub fn has(&self, item: &Item) -> bool {
         item.key().is_some_and(|k| self.entries.contains_key(&k))
     }
 
-    pub fn forget(&mut self, item: &Item) {
-        if let Some(key) = item.key()
-            && self.entries.remove(&key).is_some()
+    /// Save once for a multi-file operation and roll back the entire edit on failure.
+    pub fn forget(&mut self, keys: impl IntoIterator<Item = String>) -> Result<(), String> {
+        let removed: Vec<_> = keys.into_iter().filter_map(|key| self.entries.remove_entry(&key)).collect();
+        if !removed.is_empty()
+            && let Err(e) = self.save()
         {
-            self.save();
+            self.entries.extend(removed);
+            return Err(e);
         }
+        Ok(())
     }
 
     /// Ranking bonus, 0..~45: frecency plus affinity with the current search.
@@ -143,4 +160,33 @@ fn frecency(e: &Entry) -> f32 {
         _ => 0.2,
     };
     ((1.0 + e.count as f32).ln() / 3.0_f32.ln()).min(1.2) * recency
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::os::windows::fs::OpenOptionsExt;
+
+    #[test]
+    fn locked_history_keeps_items_and_recovers_on_retry() {
+        let path = crate::util::data_dir().join("locked-history.json");
+        let (_, storage) = crate::util::JsonFile::load::<History>(path.clone());
+        let mut history = History { storage, ..Default::default() };
+        let picks = ["home", "downloads"].map(|id| crate::search::command_item(crate::commands::find(id).unwrap()));
+        for pick in &picks {
+            history.record(pick, "").unwrap();
+        }
+        let lock = std::fs::OpenOptions::new().read(true).share_mode(0).open(&path).unwrap();
+        assert!(history.clear().is_err());
+        assert!(history.forget(picks.iter().filter_map(Item::key)).is_err());
+        assert!(history.save_error.is_some());
+        assert!(picks.iter().all(|p| history.has(p)));
+        drop(lock);
+        let (saved, _) = crate::util::JsonFile::load::<History>(path.clone());
+        assert!(picks.iter().all(|p| saved.has(p)));
+        history.forget(picks.iter().filter_map(Item::key)).unwrap();
+        assert!(history.save_error.is_none());
+        assert!(history.entries.is_empty());
+        std::fs::remove_file(path).unwrap();
+    }
 }

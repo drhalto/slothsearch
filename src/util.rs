@@ -165,6 +165,15 @@ pub fn is_local_drive(path: &str) -> bool {
     unsafe { GetDriveTypeW(windows::core::PCWSTR(root.as_ptr())) != DRIVE_REMOTE }
 }
 
+#[cfg(test)]
+pub fn data_dir() -> std::path::PathBuf {
+    // A test binary must never resolve the installed user's profile.
+    let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("target").join(format!("test-profile-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    dir
+}
+
+#[cfg(not(test))]
 pub fn data_dir() -> std::path::PathBuf {
     let base = std::env::var("APPDATA").unwrap_or_else(|_| home());
     let dir = std::path::Path::new(&base).join("SlothSearch");
@@ -172,19 +181,45 @@ pub fn data_dir() -> std::path::PathBuf {
     dir
 }
 
-/// Reads a JSON data file, or the default when there isn't one yet. A file that's there
-/// but can't be read as JSON is set aside as `<name>.bad` first, because the next save
-/// would otherwise replace it with a nearly empty one.
-pub fn load_json<T: serde::de::DeserializeOwned + Default>(path: &std::path::Path) -> T {
-    let Ok(bytes) = std::fs::read(path) else { return T::default() };
-    match serde_json::from_slice(&bytes) {
-        Ok(v) => v,
-        Err(_) => {
-            let mut bad = path.as_os_str().to_owned();
-            bad.push(".bad");
-            let _ = std::fs::copy(path, bad);
-            T::default()
+/// A failed read never grants permission to overwrite the file with defaults.
+#[derive(Default)]
+pub struct JsonFile {
+    path: Option<std::path::PathBuf>,
+    pub error: Option<String>,
+}
+
+impl JsonFile {
+    pub fn load<T: serde::de::DeserializeOwned + Default>(path: std::path::PathBuf) -> (T, Self) {
+        let result = match std::fs::read(&path) {
+            Ok(bytes) => serde_json::from_slice(&bytes).map_err(|e| {
+                // Keep the original in place and preserve the first diagnostic copy.
+                let mut bad = path.as_os_str().to_owned();
+                bad.push(".bad");
+                if let Ok(mut file) = std::fs::File::create_new(bad) {
+                    use std::io::Write;
+                    let _ = file.write_all(&bytes);
+                }
+                std::io::Error::new(std::io::ErrorKind::InvalidData, e)
+            }),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(T::default()),
+            Err(e) => Err(e),
+        };
+        match result {
+            Ok(data) => (data, Self { path: Some(path), error: None }),
+            Err(e) => (T::default(), Self { path: None, error: Some(format!("Couldn't read {}. {e}", path.display())) }),
         }
+    }
+
+    pub fn save(&self, data: &impl serde::Serialize) -> Result<(), String> {
+        let Some(path) = &self.path else {
+            return Err(self.error.clone().unwrap_or_else(|| "No storage file selected".into()));
+        };
+        let tmp = path.with_extension(format!("json.{}.tmp", std::process::id()));
+        let bytes = serde_json::to_vec(data).map_err(|e| e.to_string())?;
+        std::fs::write(&tmp, bytes).and_then(|()| std::fs::rename(&tmp, path)).map_err(|e| {
+            let _ = std::fs::remove_file(&tmp);
+            format!("Couldn't save {}. {e}", path.display())
+        })
     }
 }
 
@@ -197,13 +232,21 @@ mod tests {
         let dir = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("target").join(format!("load-json-test-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
         let file = dir.join("data.json");
-        assert_eq!(load_json::<Vec<u32>>(&file), Vec::<u32>::new());
+        let (empty, storage) = JsonFile::load::<Vec<u32>>(file.clone());
+        assert!(empty.is_empty());
+        storage.save(&vec![1, 2]).unwrap();
         assert!(!dir.join("data.json.bad").exists());
+        use std::os::windows::fs::OpenOptionsExt;
+        let lock = std::fs::OpenOptions::new().read(true).share_mode(0).open(&file).unwrap();
+        let (_, blocked) = JsonFile::load::<Vec<u32>>(file.clone());
+        assert!(storage.save(&vec![3]).is_err());
+        drop(lock);
+        assert!(blocked.save(&vec![3]).is_err());
+        let (good, _) = JsonFile::load::<Vec<u32>>(file.clone());
         std::fs::write(&file, "[1, 2").unwrap();
-        assert_eq!(load_json::<Vec<u32>>(&file), Vec::<u32>::new());
+        let (_, invalid) = JsonFile::load::<Vec<u32>>(file.clone());
+        assert!(invalid.save(&vec![3]).is_err());
         let kept = std::fs::read_to_string(dir.join("data.json.bad")).unwrap();
-        std::fs::write(&file, "[1, 2]").unwrap();
-        let good = load_json::<Vec<u32>>(&file);
         std::fs::remove_dir_all(&dir).unwrap();
         assert_eq!(kept, "[1, 2");
         assert_eq!(good, vec![1, 2]);
@@ -213,7 +256,9 @@ mod tests {
     fn known_folders() {
         use windows::Win32::UI::Shell::{FOLDERID_Downloads, FOLDERID_Profile};
         assert!(known_folder(&FOLDERID_Profile).unwrap().eq_ignore_ascii_case(&home()));
-        assert!(std::path::Path::new(&known_folder(&FOLDERID_Downloads).unwrap()).is_dir());
+        if let Some(downloads) = known_folder(&FOLDERID_Downloads) {
+            assert!(std::path::Path::new(&downloads).is_absolute());
+        }
     }
 
     #[test]

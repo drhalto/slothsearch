@@ -40,15 +40,14 @@ fn looks_like_date(s: &str) -> bool {
     // 2024-10-11 and 10/11/2024 are dates, not subtraction.
     let b = s.as_bytes();
     let digits = |r: std::ops::Range<usize>| r.clone().all(|i| b.get(i).is_some_and(u8::is_ascii_digit));
-    (b.len() == 10 && digits(0..4) && b[4] == b'-' && digits(5..7) && b[7] == b'-' && digits(8..10))
-        || {
-            // 10/11/2024, 3/4/25 or 2024/10/11; 100/5/2 is division.
-            let parts: Vec<&str> = s.split('/').collect();
-            let len = |i: usize| parts[i].len();
-            parts.len() == 3
-                && parts.iter().all(|p| !p.is_empty() && p.bytes().all(|c| c.is_ascii_digit()))
-                && ((len(0) <= 2 && len(1) <= 2 && matches!(len(2), 2 | 4)) || (len(0) == 4 && len(1) <= 2 && len(2) <= 2))
-        }
+    (b.len() == 10 && digits(0..4) && b[4] == b'-' && digits(5..7) && b[7] == b'-' && digits(8..10)) || {
+        // 10/11/2024, 3/4/25 or 2024/10/11; 100/5/2 is division.
+        let parts: Vec<&str> = s.split('/').collect();
+        let len = |i: usize| parts[i].len();
+        parts.len() == 3
+            && parts.iter().all(|p| !p.is_empty() && p.bytes().all(|c| c.is_ascii_digit()))
+            && ((len(0) <= 2 && len(1) <= 2 && matches!(len(2), 2 | 4)) || (len(0) == 4 && len(1) <= 2 && len(2) <= 2))
+    }
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -61,46 +60,71 @@ enum Tok {
     Comma,
 }
 
-/// Strips `,` only where it separates thousands groups (e.g. `1,000,000`), leaving
-/// function argument commas and malformed comma numbers alone.
-fn strip_thousands_commas(s: &str) -> String {
-    let b = s.as_bytes();
-    let mut out = String::with_capacity(s.len());
-    let mut i = 0;
-    while i < b.len() {
-        if b[i] == b','
-            && i > 0
-            && b[i - 1].is_ascii_digit()
-            && b.get(i + 1..i + 4).is_some_and(|g| g.iter().all(u8::is_ascii_digit))
-            && !b.get(i + 4).is_some_and(u8::is_ascii_digit)
-        {
-            i += 1;
-            continue;
+/// In multi-argument calls plain commas separate arguments. A comma followed
+/// by whitespace marks the argument boundary when numbers are grouped, as in
+/// max(1,000, 2,500). Only inspect commas at this call's own nesting level.
+fn argument_commas(s: &str) -> bool {
+    let mut depth = 0;
+    let mut chars = s.chars().peekable();
+    while let Some(ch) = chars.next() {
+        match ch {
+            '(' => depth += 1,
+            ')' if depth == 0 => break,
+            ')' => depth -= 1,
+            ',' if depth == 0 && chars.peek().is_some_and(|c| c.is_whitespace()) => return false,
+            _ => {}
         }
-        let ch = s[i..].chars().next().unwrap();
-        out.push(ch);
-        i += ch.len_utf8();
     }
-    out
+    true
 }
 
 fn tokenize(s: &str) -> Option<(Vec<Tok>, bool)> {
-    let owned;
-    let s = if s.contains(',') {
-        owned = strip_thousands_commas(s);
-        owned.as_str()
-    } else {
-        s
-    };
-    let c: Vec<char> = s.chars().collect();
+    let mut c = Vec::with_capacity(s.len());
+    let mut calls = Vec::new();
+    let b = s.as_bytes();
+    let mut integer_start = 0;
+    let mut in_fraction = false;
+    for (i, ch) in s.char_indices() {
+        let after_digit = i > 0 && b[i - 1].is_ascii_digit();
+        match ch {
+            '_' if after_digit && b.get(i + 1).is_some_and(u8::is_ascii_digit) => continue,
+            '_' => return None,
+            '(' => {
+                let name = s[..i].trim_end().rsplit(|c: char| !c.is_alphanumeric()).next()?.to_ascii_lowercase();
+                calls.push(matches!(name.as_str(), "max" | "min" | "pow" | "log" | "hypot") && argument_commas(&s[i + 1..]));
+            }
+            ')' => {
+                calls.pop();
+            }
+            ',' if !calls.last().copied().unwrap_or(false)
+                && after_digit
+                && !in_fraction
+                && (1..=3).contains(&(i - integer_start))
+                && b.get(i + 1..i + 4).is_some_and(|g| g.iter().all(u8::is_ascii_digit))
+                && !b.get(i + 4).is_some_and(u8::is_ascii_digit) =>
+            {
+                integer_start = i + 1;
+                continue;
+            }
+            _ => {}
+        }
+        if !ch.is_ascii_digit() {
+            in_fraction = ch == '.' || (after_digit && matches!(ch, 'e' | 'E'));
+            integer_start = i + ch.len_utf8();
+        }
+        c.push(ch);
+    }
     let mut out = Vec::new();
     let mut has_radix = false;
     let mut i = 0;
     while i < c.len() {
         let ch = c[i];
         match ch {
-            ' ' | '\t' | '_' => i += 1,
+            ' ' | '\t' => i += 1,
             '0'..='9' | '.' => {
+                if matches!(out.last(), Some(Tok::Num(_))) {
+                    return None;
+                }
                 if ch == '0' && matches!(c.get(i + 1), Some('x' | 'X' | 'b' | 'B')) {
                     let radix = if matches!(c[i + 1], 'x' | 'X') { 16 } else { 2 };
                     let start = i + 2;
@@ -108,7 +132,7 @@ fn tokenize(s: &str) -> Option<(Vec<Tok>, bool)> {
                     while j < c.len() && c[j].is_digit(radix) {
                         j += 1;
                     }
-                    if j == start {
+                    if j == start || c.get(j).is_some_and(char::is_ascii_digit) {
                         return None;
                     }
                     let text: String = c[start..j].iter().collect();
@@ -183,8 +207,8 @@ fn tokenize(s: &str) -> Option<(Vec<Tok>, bool)> {
 }
 
 const FUNCTIONS: &[&str] = &[
-    "sqrt", "cbrt", "abs", "sin", "cos", "tan", "asin", "acos", "atan", "sinh", "cosh", "tanh", "ln", "log", "log2",
-    "log10", "exp", "floor", "ceil", "round", "trunc", "min", "max", "pow", "hypot", "deg", "rad",
+    "sqrt", "cbrt", "abs", "sin", "cos", "tan", "asin", "acos", "atan", "sinh", "cosh", "tanh", "ln", "log", "log2", "log10", "exp", "floor", "ceil",
+    "round", "trunc", "min", "max", "pow", "hypot", "deg", "rad",
 ];
 
 fn constant(name: &str) -> Option<f64> {
@@ -347,8 +371,8 @@ impl Parser<'_> {
                 Some(Tok::Op('%')) => {
                     // Percent sign unless an operand follows (then it's modulo).
                     let next = self.t.get(self.i + 1);
-                    let operand_follows = matches!(next, Some(Tok::Num(_) | Tok::LParen))
-                        || matches!(next, Some(Tok::Ident(n)) if n != "of" && n != "mod");
+                    let operand_follows =
+                        matches!(next, Some(Tok::Num(_) | Tok::LParen)) || matches!(next, Some(Tok::Ident(n)) if n != "of" && n != "mod");
                     if operand_follows {
                         break;
                     }
@@ -589,16 +613,13 @@ fn convert(s: &str) -> Option<Answer> {
     let to = unit(right)?;
     // Split the left side into an amount and a unit: longest unit suffix wins.
     let left = left.trim();
-    let (amount_text, from) = (1..=left.len().min(20))
-        .rev()
-        .filter(|&n| left.is_char_boundary(left.len() - n))
-        .find_map(|n| {
-            let (a, u) = left.split_at(left.len() - n);
-            let amount = a.trim_end();
-            // The unit must be its own word ("5km" or "5 km"), and an amount must remain.
-            let joined = !a.ends_with(' ') && a.chars().last().is_some_and(|c| c.is_alphabetic());
-            (!amount.is_empty() && !joined).then(|| unit(u).map(|u| (amount, u))).flatten()
-        })?;
+    let (amount_text, from) = (1..=left.len().min(20)).rev().filter(|&n| left.is_char_boundary(left.len() - n)).find_map(|n| {
+        let (a, u) = left.split_at(left.len() - n);
+        let amount = a.trim_end();
+        // The unit must be its own word ("5km" or "5 km"), and an amount must remain.
+        let joined = !a.ends_with(' ') && a.chars().last().is_some_and(|c| c.is_alphabetic());
+        (!amount.is_empty() && !joined).then(|| unit(u).map(|u| (amount, u))).flatten()
+    })?;
     if from.dim != to.dim {
         return None;
     }
@@ -614,11 +635,7 @@ fn convert(s: &str) -> Option<Answer> {
             v.resolve()
         }
     };
-    let out = if from.dim == Dim::Temp {
-        from_kelvin(to_kelvin(amount, from), to)
-    } else {
-        amount * from.factor / to.factor
-    };
+    let out = if from.dim == Dim::Temp { from_kelvin(to_kelvin(amount, from), to) } else { amount * from.factor / to.factor };
     if !out.is_finite() {
         return None;
     }
@@ -662,6 +679,26 @@ mod tests {
         assert_eq!(v("1,2 + 3"), None);
         assert_eq!(v("1.5e3 * 2").as_deref(), Some("3000"));
         assert_eq!(v("(1+2").as_deref(), Some("3"));
+    }
+
+    #[test]
+    fn grouping_and_arguments() {
+        for (s, expected) in [
+            ("max(1,200)", "200"),
+            ("max(1, 200)", "200"),
+            ("hypot(300,400)", "500"),
+            ("min(12,345,678)", "12"),
+            ("max(1,000, 2,500)", "2500"),
+            ("max(1, min(222,333))", "222"),
+            ("1_000+5", "1005"),
+            ("0b10_01+1", "10"),
+            ("2(3+4)", "14"),
+        ] {
+            assert_eq!(v(s).as_deref(), Some(expected), "{s}");
+        }
+        for s in ["0b102", "0b102+1", "1 2+3", "1__0+1", "1.2,345+1", "1234,567+1"] {
+            assert_eq!(v(s), None, "{s}");
+        }
     }
 
     #[test]

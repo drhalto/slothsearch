@@ -57,8 +57,7 @@ impl Notes {
     /// Rescans when settings point somewhere else, when forced, or after a minute (notes
     /// come and go). The scan runs outside the lock, so `has` never waits on the disk.
     fn refresh(&self, dir: &str, force: bool) {
-        let fresh = !force
-            && self.0.lock().is_ok_and(|i| i.dir == dir && i.at.is_some_and(|t| t.elapsed() < Duration::from_secs(60)));
+        let fresh = !force && self.0.lock().is_ok_and(|i| i.dir == dir && i.at.is_some_and(|t| t.elapsed() < Duration::from_secs(60)));
         if fresh {
             return;
         }
@@ -387,7 +386,7 @@ fn git_line(s: &Status, last: Option<&(u64, String)>) -> String {
         pills.push(pill("accent", &format!("\u{2193}{} to pull", s.behind)));
     }
     if s.branch.is_some() && !s.upstream {
-        pills.push(pill("", "not pushed anywhere"));
+        pills.push(pill("", "No upstream configured"));
     } else if s.changed + s.untracked + s.ahead + s.behind == 0 {
         pills.push(pill("", "clean"));
     }
@@ -487,6 +486,7 @@ mod tests {
         assert_eq!(s, Status { branch: Some("main".into()), upstream: true, ahead: 2, behind: 1, changed: 2, untracked: 2 });
         let line = git_line(&s, Some(&(0, "Fix <it>".into())));
         assert!(line.contains("2 changed") && line.contains("\u{2191}2 to push") && line.contains("Fix &lt;it&gt;"));
+        assert!(git_line(&parse_status("# branch.head main\n"), None).contains("No upstream configured"));
         assert!(git_line(&parse_status("# branch.head (detached)\n"), None).contains("detached HEAD"));
         assert!(git_line(&parse_status("# branch.head main\n# branch.upstream o/main\n# branch.ab +0 -0\n"), None).contains("clean"));
     }

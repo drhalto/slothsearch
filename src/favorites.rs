@@ -16,6 +16,8 @@ pub struct Favorite {
 
 #[derive(Default, Serialize, Deserialize)]
 pub struct Favorites {
+    #[serde(skip)]
+    pub storage: crate::util::JsonFile,
     pub items: Vec<Favorite>,
 }
 
@@ -31,17 +33,17 @@ pub fn short_url(url: &str) -> String {
 
 impl Favorites {
     pub fn load() -> Favorites {
-        crate::util::load_json(&path())
+        let (mut data, storage) = crate::util::JsonFile::load::<Self>(path());
+        data.storage = storage;
+        data
     }
 
-    fn save(&self) {
-        let p = path();
-        let tmp = p.with_extension("json.tmp");
-        if let Ok(text) = serde_json::to_string_pretty(self)
-            && std::fs::write(&tmp, text).is_ok()
-        {
-            let _ = std::fs::rename(&tmp, &p);
-        }
+    /// Publish the edited list only after the replacement reached disk.
+    fn replace(&mut self, items: Vec<Favorite>) -> Result<(), String> {
+        let edited = Self { items, ..Default::default() };
+        self.storage.save(&edited)?;
+        self.items = edited.items;
+        Ok(())
     }
 
     pub fn position(&self, item: &Item) -> Option<usize> {
@@ -54,43 +56,46 @@ impl Favorites {
     }
 
     /// Pins or unpins; returns true when it's now pinned.
-    pub fn toggle(&mut self, item: &Item) -> bool {
+    pub fn toggle(&mut self, item: &Item) -> Result<bool, String> {
+        let mut items = self.items.clone();
         if let Some(i) = self.position(item) {
-            self.items.remove(i);
-            self.save();
-            return false;
+            items.remove(i);
+            self.replace(items)?;
+            return Ok(false);
         }
         if item.key().is_none() {
-            return false;
+            return Err("This result cannot be pinned".into());
         }
         let (title, subtitle) = match &item.target {
             Target::Url { url } if !url.starts_with("everything:") => (short_url(url), "Web page".to_string()),
             Target::Path { path, .. } => (item.title.clone(), crate::util::tilde(crate::util::parent(path))),
             _ => (item.title.clone(), item.subtitle.clone()),
         };
-        self.items.push(Favorite { kind: item.kind, title, subtitle, target: item.target.clone() });
-        self.save();
-        true
+        items.push(Favorite { kind: item.kind, title, subtitle, target: item.target.clone() });
+        self.replace(items)?;
+        Ok(true)
     }
 
-    pub fn move_by(&mut self, item: &Item, delta: isize) {
-        let Some(i) = self.position(item) else { return };
+    pub fn move_by(&mut self, item: &Item, delta: isize) -> Result<(), String> {
+        let Some(i) = self.position(item) else { return Ok(()) };
         let j = (i as isize + delta).clamp(0, self.items.len() as isize - 1) as usize;
         if i != j {
-            let f = self.items.remove(i);
-            self.items.insert(j, f);
-            self.save();
+            let mut items = self.items.clone();
+            items.swap(i, j);
+            self.replace(items)?;
         }
+        Ok(())
     }
 
-    pub fn rename(&mut self, item: &Item, title: &str) -> bool {
+    pub fn rename(&mut self, item: &Item, title: &str) -> Result<bool, String> {
         let title = title.trim();
         if let (Some(i), false) = (self.position(item), title.is_empty()) {
-            self.items[i].title = title.to_string();
-            self.save();
-            true
+            let mut items = self.items.clone();
+            items[i].title = title.to_string();
+            self.replace(items)?;
+            Ok(true)
         } else {
-            false
+            Ok(false)
         }
     }
 }

@@ -6,8 +6,8 @@ use std::sync::mpsc::{Receiver, Sender, channel};
 use std::time::{Duration, Instant, SystemTime};
 
 use eframe::egui::{
-    self, Align2, Color32, CornerRadius, Event, Key, Modifiers, Pos2, Rect, RichText, ScrollArea, Sense, Shadow, Stroke,
-    StrokeKind, TextEdit, TextureHandle, Ui, UiBuilder, WidgetInfo, WidgetType, pos2, text::LayoutJob, vec2,
+    self, Align2, Color32, CornerRadius, Event, Key, Modifiers, Pos2, Rect, RichText, ScrollArea, Sense, Shadow, Stroke, StrokeKind, TextEdit,
+    TextureHandle, Ui, UiBuilder, WidgetInfo, WidgetType, pos2, text::LayoutJob, vec2,
 };
 use raw_window_handle::{HasWindowHandle, RawWindowHandle};
 
@@ -16,6 +16,7 @@ use crate::commands::{self, AppCmd};
 use crate::config;
 use crate::everything::{self, Error, Health, Results};
 use crate::explorer::Scope;
+use crate::filters::{self, Filter};
 use crate::history::History;
 use crate::icons::{self, Image};
 use crate::launch::{self, Act, Outcome};
@@ -27,7 +28,6 @@ use crate::shell::{self, Event as ShellEvent, MARGIN, Mode, TrayCmd, WIN_W};
 use crate::snip::Outcome as Snipped;
 use crate::theme::{self, Palette, icons as icon_font, mono, regular, semibold};
 use crate::util::{extension, human_age, human_size, now_secs, tilde};
-use crate::filters::{self, Filter};
 use crate::webpreview::{Source, WebPreview};
 
 const PANEL_W: f32 = WIN_W - 2.0 * MARGIN;
@@ -42,6 +42,7 @@ const RADIUS: u8 = 14;
 pub enum Msg {
     Shell(ShellEvent),
     Apps(Vec<App>),
+    MissingPaths(std::collections::HashSet<String>),
     Projects(Vec<Project>),
     Files(everything::Response),
     Icon(IconKey, u32, Option<Image>),
@@ -201,7 +202,10 @@ pub struct SlothSearch {
     keys: Vec<KeyCmd>,
     /// Keys that came in with typing, held a frame so the search box takes the text first.
     keys_next: Vec<KeyCmd>,
-    actions_open: bool,
+    // Snapshot the menu so a note or file reply cannot reorder a live action list.
+    menu: Option<Vec<launch::Action>>,
+    held: std::collections::HashSet<Key>,
+    deferred_enter: Option<u64>,
     action_sel: usize,
     /// The actions menu's first visible row, when it's too tall to show them all.
     action_top: usize,
@@ -231,8 +235,8 @@ pub struct SlothSearch {
     projects_at: Option<Instant>,
     cfg_mtime: Option<SystemTime>,
 
-    text_previews: HashMap<(String, Option<u64>), Option<Vec<String>>>,
-    folder_counts: HashMap<String, Option<usize>>,
+    previews: preview::Loader,
+    checking_home: bool,
     /// Preview cards for repos and noted folders, by path; the thread that builds them;
     /// and which folders have a project note.
     cards: HashMap<String, CardSlot>,
@@ -278,8 +282,6 @@ impl SlothSearch {
         prepare_window(hwnd);
 
         let (cfg, cfg_err) = config::load();
-        let pal = theme::palette(theme::wants_dark(&cfg.theme));
-        style(&ctx, &pal);
 
         let (tx, rx) = channel::<Msg>();
         let everything = {
@@ -293,6 +295,29 @@ impl SlothSearch {
                 ctx.request_repaint();
             })
         };
+        {
+            let (tx, ctx) = (tx.clone(), ctx.clone());
+            shell::spawn(hwnd, cfg.hotkey.clone(), cfg.switcher_hotkey.clone(), cfg.explorer_scope, move |e| {
+                let _ = tx.send(Msg::Shell(e));
+                ctx.request_repaint();
+            });
+        }
+
+        let mut app = Self::init(ctx.clone(), hwnd, (cfg, cfg_err), (tx, rx), everything);
+        app.refresh_sources(&ctx, true);
+        app
+    }
+
+    // The state machine can run without global hotkeys, a tray icon or live file searches.
+    fn init(
+        ctx: egui::Context,
+        hwnd: isize,
+        (cfg, cfg_err): (config::Config, Option<String>),
+        (tx, rx): (Sender<Msg>, Receiver<Msg>),
+        everything: Sender<everything::Job>,
+    ) -> Self {
+        let pal = theme::palette(theme::wants_dark(&cfg.theme));
+        style(&ctx, &pal);
         let icons = {
             let (tx, ctx) = (tx.clone(), ctx.clone());
             icons::Loader::spawn(move |key, size, img| {
@@ -307,15 +332,7 @@ impl SlothSearch {
                 ctx.request_repaint();
             })
         };
-        {
-            let (tx, ctx) = (tx.clone(), ctx.clone());
-            shell::spawn(hwnd, cfg.hotkey.clone(), cfg.switcher_hotkey.clone(), cfg.explorer_scope, move |e| {
-                let _ = tx.send(Msg::Shell(e));
-                ctx.request_repaint();
-            });
-        }
-
-        let mut app = SlothSearch {
+        SlothSearch {
             hwnd,
             tx,
             rx,
@@ -348,7 +365,9 @@ impl SlothSearch {
             pending_since: None,
             keys: Vec::new(),
             keys_next: Vec::new(),
-            actions_open: false,
+            menu: None,
+            held: Default::default(),
+            deferred_enter: None,
             action_sel: 0,
             action_top: 0,
             action_wheel: 0.0,
@@ -369,8 +388,8 @@ impl SlothSearch {
             apps_at: None,
             projects_at: None,
             cfg_mtime: config::modified(),
-            text_previews: HashMap::new(),
-            folder_counts: HashMap::new(),
+            previews: preview::Loader::new(ctx.clone()),
+            checking_home: false,
             cards: HashMap::new(),
             card_builder,
             notes,
@@ -388,9 +407,7 @@ impl SlothSearch {
             restore: None,
             marked: Vec::new(),
             release_pointer: false,
-        };
-        app.refresh_sources(&ctx, true);
-        app
+        }
     }
 
     // -----------------------------------------------------------------------------------
@@ -412,6 +429,31 @@ impl SlothSearch {
         }
         // Which folders have notes, so they're known before one is selected.
         let _ = self.card_builder.send(projectcard::Job::Index { notes: self.engine.cfg.notes.clone(), force });
+    }
+
+    fn check_home(&mut self, ctx: &egui::Context) {
+        if self.checking_home {
+            return;
+        }
+        let paths: std::collections::HashSet<_> = self
+            .engine
+            .favorites
+            .items
+            .iter()
+            .map(|f| &f.target)
+            .chain(self.engine.history.recent(40).into_iter().map(|e| &e.target))
+            .filter_map(|t| match t {
+                Target::Path { path, .. } | Target::Project { path } => Some(path.clone()),
+                _ => None,
+            })
+            .collect();
+        self.checking_home = true;
+        let (tx, ctx) = (self.tx.clone(), ctx.clone());
+        std::thread::spawn(move || {
+            let missing = paths.into_iter().filter(|p| matches!(std::path::Path::new(p).try_exists(), Ok(false))).collect();
+            let _ = tx.send(Msg::MissingPaths(missing));
+            ctx.request_repaint();
+        });
     }
 
     fn check_health(&mut self) {
@@ -486,6 +528,15 @@ impl SlothSearch {
         match msg {
             Msg::Shell(ShellEvent::Show { scope, wins, mode }) => {
                 self.reload_config_if_changed();
+                self.held.clear();
+                self.previews.clear();
+                self.deferred_enter = None;
+                if self.engine.favorites.storage.error.is_some() {
+                    self.engine.favorites = crate::favorites::Favorites::load();
+                }
+                if self.engine.history.storage.error.is_some() {
+                    self.engine.history = History::load();
+                }
                 let dark = theme::wants_dark(&self.engine.cfg.theme);
                 if dark != self.pal.dark {
                     self.pal = theme::palette(dark);
@@ -493,11 +544,11 @@ impl SlothSearch {
                 }
                 style(ctx, &self.pal);
                 self.engine.wins = wins;
+                self.check_home(ctx);
                 let long_gone = self.hidden_at.is_none_or(|t| t.elapsed() > Duration::from_secs(90));
                 let fresh = long_gone || scope != self.scope || mode != self.mode;
                 if long_gone {
                     self.marked.clear();
-                    self.folder_counts.clear();
                 }
                 // If reopened during the 2-frame hide before an overlay spawned, cancel that pending launch.
                 if self.overlay_start.take().is_some() {
@@ -519,7 +570,7 @@ impl SlothSearch {
                 self.pointer_seen = false;
                 self.had_focus = false;
                 self.focus_input = true;
-                self.actions_open = false;
+                self.menu = None;
                 self.armed = None;
                 self.toast = None;
                 self.user_moved = false;
@@ -548,16 +599,29 @@ impl SlothSearch {
             Msg::Shell(ShellEvent::HotkeyConflict(keys)) => {
                 self.warning = Some(format!("Couldn't register {}. Change it in settings.", keys.join(", ")));
             }
+            Msg::MissingPaths(missing) => {
+                self.checking_home = false;
+                if self.engine.missing != missing {
+                    self.engine.missing = missing;
+                    if self.visible && self.query.is_empty() && self.filter.is_none() && self.scope.is_none() && self.mode == Mode::All {
+                        self.rebuild();
+                    }
+                }
+            }
             Msg::Apps(v) => {
                 if !v.is_empty() {
-                    self.engine.apps = v;
-                    self.built = None;
+                    self.engine.set_apps(v);
+                    if self.visible {
+                        self.rebuild();
+                    }
                 }
             }
             Msg::Projects(v) => {
                 if !v.is_empty() {
                     self.engine.projects = v;
-                    self.built = None;
+                    if self.visible {
+                        self.rebuild();
+                    }
                 }
             }
             Msg::Files(r) => {
@@ -565,9 +629,7 @@ impl SlothSearch {
                     if r.results.iter().any(|x| matches!(x, Err(Error::NotRunning))) {
                         self.everything_missing = !launch::everything_installed();
                         self.health = Some(Health::NotRunning);
-                    } else if r.results.iter().any(Result::is_ok)
-                        && matches!(self.health, Some(Health::NotRunning | Health::Indexing))
-                    {
+                    } else if r.results.iter().any(Result::is_ok) && matches!(self.health, Some(Health::NotRunning | Health::Indexing)) {
                         self.health = None;
                         self.health_at = None;
                         self.check_health();
@@ -589,7 +651,6 @@ impl SlothSearch {
                 };
                 let now = ctx.cumulative_frame_nr();
                 self.textures.insert((key, size), (state, now));
-                self.trim_textures(now);
             }
             Msg::Health(h) => {
                 self.everything_missing = h == everything::Health::NotRunning && !launch::everything_installed();
@@ -609,10 +670,11 @@ impl SlothSearch {
                 // Done: the snip is on the clipboard, in its preview, and the launcher stays away.
                 Some(Ok(Snipped::Image)) => self.away = None,
                 // A recording: back with the new file as the search, ready to open or drag.
-                Some(Ok(Snipped::Video(path))) => {
+                Some(Ok(Snipped::Video { path, copied })) => {
                     self.away = None;
                     let name = crate::util::file_name(&path).to_string();
-                    self.restore = Some(Restore { query: name, toast: Some(("Recording saved and copied".into(), false)), ..Default::default() });
+                    let status = if copied { "Recording saved and copied" } else { "Recording saved. Clipboard was busy" };
+                    self.restore = Some(Restore { query: name, toast: Some((status.into(), !copied)), ..Default::default() });
                 }
                 Some(Err(e)) => self.restore = self.away.take().map(|r| Restore { toast: Some((e, true)), ..r }),
                 None => self.restore = self.away.take(),
@@ -621,14 +683,14 @@ impl SlothSearch {
                 self.toast = Some(match result {
                     Ok(true) => {
                         let gone: Vec<String> = paths.iter().map(|p| p.to_lowercase()).collect();
+                        self.engine.missing.extend(paths.iter().cloned());
                         self.marked.retain(|p| !gone.contains(&p.to_lowercase()));
                         for r in self.files.iter_mut().flatten() {
                             r.hits.retain(|h| !gone.contains(&h.path().to_lowercase()));
                         }
-                        for p in &paths {
-                            let item = Item::new(Kind::File, "", "", crate::model::Icon::Glyph(' '), Target::Path { path: p.clone(), folder: false });
-                            self.engine.history.forget(&item);
-                        }
+                        let keys = paths.iter().filter_map(|p| crate::model::target_key(&Target::Path { path: p.clone(), folder: false }));
+                        // Save errors remain visible in the footer until a successful write.
+                        let _ = self.engine.history.forget(keys);
                         // Ask Everything again; its index already has the change.
                         self.built = None;
                         self.rebuild();
@@ -664,13 +726,7 @@ impl SlothSearch {
             self.toast = Some((why.into(), Instant::now(), true));
             return;
         }
-        self.away = Some(Restore {
-            query: self.query.clone(),
-            filter: self.filter.clone(),
-            scope: self.scope.clone(),
-            mode: self.mode,
-            toast: None,
-        });
+        self.away = Some(Restore { query: self.query.clone(), filter: self.filter.clone(), scope: self.scope.clone(), mode: self.mode, toast: None });
         self.overlay_start = Some(which);
         self.begin_hide();
     }
@@ -743,20 +799,23 @@ impl SlothSearch {
 
     fn sync_query(&mut self) {
         self.chipify();
+        if self.mode == Mode::Windows && self.effective().0.is_some() {
+            self.mode = Mode::All;
+        }
         let now = (self.query.clone(), self.scope.clone(), self.mode, self.filter.as_ref().map(|f| f.key.clone()));
         if self.built.as_ref() == Some(&now) {
             return;
         }
         let text_changed = self.built.as_ref().is_none_or(|b| b.0 != now.0);
-        let context_changed = self.built.as_ref().is_none_or(|b| {
-            b.1 != now.1 || b.2 != now.2 || b.3 != now.3 || filters::parse(&b.0).0 != filters::parse(&now.0).0
-        });
+        let context_changed =
+            self.built.as_ref().is_none_or(|b| b.1 != now.1 || b.2 != now.2 || b.3 != now.3 || filters::parse(&b.0).0 != filters::parse(&now.0).0);
         self.built = Some(now);
         if text_changed || context_changed {
             self.user_moved = false;
-            self.actions_open = false;
+            self.menu = None;
             self.armed = None;
         }
+        self.deferred_enter = None;
         self.req_id += 1;
         let (filter, rest) = self.effective();
         let searches = match self.mode {
@@ -769,14 +828,12 @@ impl SlothSearch {
         if context_changed {
             self.files.clear();
         }
+        self.files.retain(Result::is_ok);
         let apostrophe_free = !crate::search::is_everything_syntax(&rest);
         let strip_ap = |s: &str| s.replace(['\'', '\u{2019}'], "");
-        let terms: Vec<String> = rest
-            .to_lowercase()
-            .split_whitespace()
-            .map(|t| if apostrophe_free { strip_ap(t) } else { t.to_string() })
-            .collect();
+        let terms: Vec<String> = rest.to_lowercase().split_whitespace().map(|t| if apostrophe_free { strip_ap(t) } else { t.to_string() }).collect();
         for r in self.files.iter_mut().flatten() {
+            r.total = 0;
             r.hits.retain(|h| {
                 let n = h.name.to_lowercase();
                 let n = if apostrophe_free { strip_ap(&n) } else { n };
@@ -788,13 +845,16 @@ impl SlothSearch {
             self.pending_since = None;
         } else {
             self.pending_since = Some(Instant::now());
-            let _ = self.everything.send(everything::Job::Search(everything::Request { id: self.req_id, searches }));
+            if self.everything.send(everything::Job::Search(everything::Request { id: self.req_id, searches })).is_err() {
+                self.pending_since = None;
+                self.files = vec![Err(Error::NoReply)];
+            }
         }
         self.rebuild();
     }
 
     fn rebuild(&mut self) {
-        let keep = if self.user_moved { self.selected_item().map(ident) } else { None };
+        let keep = if self.user_moved || self.menu.is_some() { self.selected_item().map(|item| item.target.clone()) } else { None };
         let (filter, rest) = self.effective();
         self.sections = match (&self.renaming, self.mode) {
             // Renaming: one row that previews the new name.
@@ -819,17 +879,22 @@ impl SlothSearch {
                 }
             }
         };
-        self.flat = self
-            .sections
-            .iter()
-            .enumerate()
-            .flat_map(|(si, s)| (0..s.items.len()).map(move |ii| (si, ii)))
-            .collect();
-        self.selected = keep
-            .and_then(|k| self.flat.iter().position(|&(s, i)| ident(&self.sections[s].items[i]) == k))
-            .unwrap_or(0);
-        self.action_sel = 0;
-        self.action_top = 0;
+        self.flat = self.sections.iter().enumerate().flat_map(|(si, s)| (0..s.items.len()).map(move |ii| (si, ii))).collect();
+        let kept = keep.and_then(|k| self.flat.iter().position(|&(s, i)| self.sections[s].items[i].target == k));
+        self.selected = kept.unwrap_or(0);
+        if kept.is_none() {
+            self.user_moved = false;
+        }
+        if self.menu.is_some() && kept.is_none() {
+            self.menu = None;
+            self.keys.clear();
+            self.keys_next.clear();
+            self.toast = Some(("That result is no longer available".into(), Instant::now(), true));
+        }
+        if self.menu.is_none() {
+            self.action_sel = 0;
+            self.action_top = 0;
+        }
         self.anchor = None;
     }
 
@@ -837,18 +902,13 @@ impl SlothSearch {
     /// drawn this frame). Big thumbnails are a quarter megabyte each, so far fewer stay.
     fn trim_textures(&mut self, now: u64) {
         for (big, cap) in [(false, 1500usize), (true, 96)] {
-            let mut ages: Vec<(u64, (IconKey, u32))> =
-                self.textures.iter().filter(|((_, px), _)| (*px > 48) == big).map(|(k, (_, used))| (*used, k.clone())).collect();
+            let mut ages: Vec<u64> = self.textures.iter().filter(|((_, px), _)| (*px > 48) == big).map(|(_, (_, used))| *used).collect();
             if ages.len() <= cap {
                 continue;
             }
-            ages.sort_by_key(|a| a.0);
             let extra = ages.len() - cap * 3 / 4;
-            for (used, key) in ages.into_iter().take(extra) {
-                if used < now {
-                    self.textures.remove(&key);
-                }
-            }
+            let cutoff = *ages.select_nth_unstable(extra - 1).1;
+            self.textures.retain(|(_, px), (_, used)| (*px > 48) != big || *used > cutoff || *used >= now);
         }
     }
 
@@ -862,7 +922,10 @@ impl SlothSearch {
     fn begin_hide(&mut self) {
         if self.visible && self.hiding == 0 {
             self.hiding = 2;
-            self.actions_open = false;
+            self.web_wait = None;
+            self.previews.clear();
+            self.deferred_enter = None;
+            self.menu = None;
             self.web.hide();
             self.web_rect = None;
         }
@@ -870,8 +933,9 @@ impl SlothSearch {
 
     /// Shows or hides the web preview to match what the preview pane drew this frame.
     fn apply_web(&mut self, ctx: &egui::Context) {
-        let target = self.web_target.take().filter(|_| self.visible && self.hiding == 0 && !self.actions_open && !self.filter_menu);
+        let target = self.web_target.take().filter(|_| self.visible && self.hiding == 0 && self.menu.is_none() && !self.filter_menu);
         let Some((src, rect)) = target else {
+            self.web_wait = None;
             self.web.hide();
             self.web_rect = None;
             return;
@@ -890,6 +954,8 @@ impl SlothSearch {
                     return;
                 }
             }
+        } else {
+            self.web_wait = None;
         }
         let ppp = ctx.pixels_per_point();
         let px = [
@@ -902,23 +968,34 @@ impl SlothSearch {
         self.web_rect = Some(rect);
     }
 
+    fn show_error(&mut self, message: String) {
+        self.toast = Some((message, Instant::now(), true));
+    }
+
     fn run(&mut self, act: Act, flat_index: usize) {
+        self.deferred_enter = None;
         let Some(&(s, i)) = self.flat.get(flat_index) else { return };
         let item = self.sections[s].items[i].clone();
 
         // Favorites live here, not in launch.rs.
         match act {
             Act::Favorite => {
-                let on = self.engine.favorites.toggle(&item);
+                let on = match self.engine.favorites.toggle(&item) {
+                    Ok(on) => on,
+                    Err(e) => return self.show_error(e),
+                };
                 let msg = if on { "Added to Favorites" } else { "Removed from Favorites" };
                 self.toast = Some((msg.into(), Instant::now(), false));
                 self.built = None;
                 return;
             }
             Act::MoveUp | Act::MoveDown => {
-                self.engine.favorites.move_by(&item, if act == Act::MoveUp { -1 } else { 1 });
+                if let Err(e) = self.engine.favorites.move_by(&item, if act == Act::MoveUp { -1 } else { 1 }) {
+                    return self.show_error(e);
+                }
                 self.user_moved = true;
-                self.built = None;
+                self.rebuild();
+                self.scroll_to_selected = true;
                 return;
             }
             Act::Rename => {
@@ -977,15 +1054,22 @@ impl SlothSearch {
         let outcome = launch::run(act, &item, &env);
         // "Show all N matches in Everything" is a search, not a place to come back to.
         let passing = matches!(&item.target, Target::Url { url } if url.starts_with("everything:"));
-        if !matches!(outcome, Outcome::Error(_) | Outcome::Forget) && act != Act::CloseWindow && !passing {
-            self.engine.history.record(&item, &self.query);
+        if !matches!(outcome, Outcome::Error(_) | Outcome::Forget)
+            && act != Act::CloseWindow
+            && !passing
+            && !matches!(outcome, Outcome::App(AppCmd::ClearHistory))
+        {
+            // Opening a result still succeeds when saving history fails.
+            let _ = self.engine.history.record(&item, &self.query);
         }
         match outcome {
             Outcome::Hide => self.begin_hide(),
             Outcome::Toast(t) => self.toast = Some((t, Instant::now(), false)),
             Outcome::Error(e) => self.toast = Some((e, Instant::now(), true)),
             Outcome::Forget => {
-                self.engine.history.forget(&item);
+                if let Err(e) = self.engine.history.forget(item.key()) {
+                    return self.show_error(e);
+                }
                 self.toast = Some(("Removed from recents".into(), Instant::now(), false));
                 self.built = None;
             }
@@ -1057,7 +1141,7 @@ impl SlothSearch {
     /// Drags these files out to another app. Windows runs the drag in its own loop.
     fn drag_out(&mut self, paths: Vec<String>) {
         self.release_pointer = true;
-        self.actions_open = false;
+        self.menu = None;
         if launch::drag_files(self.hwnd, &paths) {
             self.toast = Some((format!("Dropped {}", count_or_name(&paths)), Instant::now(), false));
         }
@@ -1101,8 +1185,7 @@ impl SlothSearch {
                 self.cfg_mtime = None;
                 self.reload_config_if_changed();
                 self.textures.clear();
-                self.text_previews.clear();
-                self.folder_counts.clear();
+                self.previews.clear();
                 self.cards.clear();
                 self.web.invalidate();
                 self.toast = say("Reloading apps, projects and settings");
@@ -1128,8 +1211,9 @@ impl SlothSearch {
                 }
             }
             AppCmd::ClearHistory => {
-                self.engine.history = History::default();
-                let _ = std::fs::remove_file(crate::util::data_dir().join("history.json"));
+                if let Err(e) = self.engine.history.clear() {
+                    return self.show_error(e);
+                }
                 self.built = None;
                 self.toast = say("History cleared");
             }
@@ -1139,6 +1223,7 @@ impl SlothSearch {
     }
 }
 
+mod preview;
 mod view;
 
 static CTX: std::sync::OnceLock<egui::Context> = std::sync::OnceLock::new();
@@ -1168,16 +1253,6 @@ fn count_or_name(paths: &[String]) -> String {
         [one] => crate::util::file_name(one).to_string(),
         _ => format!("{} items", paths.len()),
     }
-}
-
-/// Identity of a row across rebuilds, to keep the selection on it.
-fn ident(item: &Item) -> String {
-    item.key().unwrap_or_else(|| match &item.target {
-        Target::Window { hwnd, .. } => format!("win:{hwnd}"),
-        Target::Calc { .. } => "calc".into(),
-        Target::Web { .. } => "web".into(),
-        _ => item.title.clone(),
-    })
 }
 
 fn style(ctx: &egui::Context, pal: &Palette) {
@@ -1251,15 +1326,7 @@ fn make_popup(hwnd: isize) {
         let framed = (WS_CAPTION | WS_SYSMENU | WS_MINIMIZEBOX | WS_MAXIMIZEBOX | WS_THICKFRAME | WS_BORDER).0 as isize;
         let style = GetWindowLongPtrW(h, GWL_STYLE);
         SetWindowLongPtrW(h, GWL_STYLE, (style & !framed) | WS_POPUP.0 as isize);
-        let _ = SetWindowPos(
-            h,
-            None,
-            0,
-            0,
-            0,
-            0,
-            SWP_FRAMECHANGED | SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE,
-        );
+        let _ = SetWindowPos(h, None, 0, 0, 0, 0, SWP_FRAMECHANGED | SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE);
     }
 }
 

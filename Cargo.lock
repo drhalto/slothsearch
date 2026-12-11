@@ -2897,6 +2897,7 @@ dependencies = [
  "serde",
  "serde_json",
  "toml",
+ "webview2-com",
  "windows",
  "winresource",
  "wry",

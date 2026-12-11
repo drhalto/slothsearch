@@ -39,12 +39,28 @@ impl Kind {
 /// What activating a row acts on. Serializable so recents can be rebuilt from history.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub enum Target {
-    App { id: String, exe: Option<String> },
-    Path { path: String, folder: bool },
-    Project { path: String },
-    Window { hwnd: isize, exe: String, aumid: Option<String> },
-    Command { id: String },
-    Calc { copy: String },
+    App {
+        id: String,
+        exe: Option<String>,
+    },
+    Path {
+        path: String,
+        folder: bool,
+    },
+    Project {
+        path: String,
+    },
+    Window {
+        hwnd: isize,
+        exe: String,
+        aumid: Option<String>,
+    },
+    Command {
+        id: String,
+    },
+    Calc {
+        copy: String,
+    },
     /// A color typed as `#hex` / `rgb()`, or picked off the screen; or, with `base`, one
     /// from the palette that goes with that color.
     Color {
@@ -52,10 +68,16 @@ pub enum Target {
         #[serde(default)]
         base: Option<[u8; 3]>,
     },
-    Url { url: String },
-    Web { query: String },
+    Url {
+        url: String,
+    },
+    Web {
+        query: String,
+    },
     /// Replace the search text (completing a `type:` filter).
-    Complete { query: String },
+    Complete {
+        query: String,
+    },
 }
 
 impl Target {

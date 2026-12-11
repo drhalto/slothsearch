@@ -59,7 +59,7 @@ pub enum Outcome {
     /// A picture: on the clipboard, and up in its preview until saved or closed.
     Image,
     /// A recording, saved here (and copied as a file).
-    Video(String),
+    Video { path: String, copied: bool },
 }
 
 const BG: [u8; 3] = [32, 32, 36];
@@ -151,8 +151,8 @@ pub fn snip(closed: impl FnOnce(Option<Result<Outcome, String>>)) {
         drop(s); // Let go of the frozen screen before recording the live one.
         return closed(Some(crate::record::record(screen).map(|p| {
             let p = p.to_string_lossy().into_owned();
-            crate::launch::copy_files(&[&p]);
-            Outcome::Video(p)
+            let copied = crate::launch::copy_files(&[&p]);
+            Outcome::Video { path: p, copied }
         })));
     }
     let shot = Shot::new(&s.frozen.dib, r, screen);
@@ -217,14 +217,7 @@ fn bar_layout(at: POINT, origin: POINT) -> Bar {
     let close = rect.right - pad - btn;
     Bar {
         rect,
-        buttons: [
-            button(x0),
-            button(x0 + btn + gap),
-            button(x1),
-            button(x1 + btn + gap),
-            button(x1 + 2 * (btn + gap)),
-            button(close),
-        ],
+        buttons: [button(x0), button(x0 + btn + gap), button(x1), button(x1 + btn + gap), button(x1 + 2 * (btn + gap)), button(close)],
         label: RECT { left: label_left, top, right: label_left + lw, bottom: top + h },
         dividers: [x1 - sep / 2, label_left - sep / 2, close - sep / 2],
         s,
