@@ -4,7 +4,7 @@
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>SlothSearch — Spotlight for Windows</title>
-<meta name="description" content="SlothSearch is a free, open-source launcher for Windows. Press Alt+Space to find apps, every file on your disk, open windows, git repos, Settings pages and math as you type.">
+<meta name="description" content="Press Alt+Space to find files, search code, reopen a workspace or switch windows. SlothSearch is a free, open-source Windows launcher with clipboard and screenshot tools.">
 <meta name="theme-color" content="#12101B">
 <meta name="color-scheme" content="dark">
 <link rel="canonical" href="https://slothsearch.drhalto.com/">
@@ -12,7 +12,7 @@
 <link rel="apple-touch-icon" href="apple-touch-icon.png">
 <meta property="og:type" content="website">
 <meta property="og:title" content="SlothSearch — Spotlight for Windows">
-<meta property="og:description" content="Press Alt+Space. Apps, every file on your disk, open windows, repos and math, as you type. Free and open source.">
+<meta property="og:description" content="Find a PDF from last week, search inside a project or reopen your workspace. Press Alt+Space to get started with this free Windows launcher.">
 <meta property="og:url" content="https://slothsearch.drhalto.com/">
 <meta property="og:image" content="https://slothsearch.drhalto.com/img/og.png">
 <meta property="og:image:width" content="1200">
@@ -99,7 +99,7 @@ h1 em { font-style: normal; color: var(--amber); }
 .sloth { transform-origin: 50% 85%; transition: transform 2.8s cubic-bezier(0.22, 0.7, 0.2, 1); filter: drop-shadow(0 30px 40px rgba(0, 0, 0, 0.45)); }
 .sloth img { width: 100%; height: auto; animation: breathe 7s ease-in-out infinite; transform-origin: 50% 100%; }
 @keyframes breathe { 0%, 100% { transform: scale(1); } 50% { transform: scale(1.012, 1.018); } }
-.bubble { position: absolute; right: -6%; top: -9%; margin: 0; font: 500 13px/1.35 var(--sans); padding: 8px 12px; border-radius: 12px 12px 12px 4px; background: var(--surface-hi); border: 1px solid var(--border-hi); color: var(--text-2); box-shadow: 0 10px 24px rgba(0, 0, 0, 0.35); max-width: 21ch; }
+.bubble { position: absolute; right: 0; top: -9%; margin: 0; font: 500 13px/1.35 var(--sans); padding: 8px 12px; border-radius: 12px 12px 12px 4px; background: var(--surface-hi); border: 1px solid var(--border-hi); color: var(--text-2); box-shadow: 0 10px 24px rgba(0, 0, 0, 0.35); max-width: 21ch; }
 @media (max-width: 900px) {
   .hero-grid { grid-template-columns: 1fr; }
   .mascot { width: min(260px, 66%); order: -1; margin-top: 28px; }
@@ -124,11 +124,18 @@ h2 { font-size: clamp(30px, 4vw, 42px); letter-spacing: -0.02em; line-height: 1.
 .card h3 { margin: 0 0 8px; font-size: 18px; font-weight: 600; }
 .card p { margin: 0; color: var(--text-2); font-size: 16px; }
 
-.problems { display: grid; grid-template-columns: repeat(3, 1fr); gap: 16px; }
-.problems .label { font: 600 12px var(--sans); letter-spacing: 0.1em; text-transform: uppercase; color: var(--text-3); margin: 0 0 10px; }
-.answer { margin-top: 18px; display: flex; gap: 14px; align-items: center; padding: 18px 22px; border-radius: var(--radius); border: 1px solid rgba(246, 184, 64, 0.35); background: linear-gradient(90deg, rgba(246, 184, 64, 0.10), rgba(78, 62, 168, 0.12)); color: var(--text); font-weight: 500; }
-.answer img { width: 34px; height: 34px; flex: none; }
-@media (max-width: 860px) { .problems { grid-template-columns: 1fr; } }
+.examples { list-style: none; padding: 0; margin: 0; border-block: 1px solid var(--border-hi); }
+.examples li { display: grid; grid-template-columns: minmax(14em, 1fr) 2fr 8em; gap: 20px; align-items: center; padding: 18px 0; }
+.examples li + li { border-top: 1px solid var(--border); }
+.examples code { color: var(--cream); font-size: 16px; }
+.examples code::before { content: "›"; color: var(--amber); margin-right: 12px; }
+.examples button { justify-self: end; }
+.examples span { color: var(--text-2); font-size: 16px; }
+@media (max-width: 760px) {
+  .examples li { grid-template-columns: minmax(0, 1fr) auto; gap: 6px 12px; }
+  .examples span { grid-column: 1 / -1; }
+  .examples button { grid-area: 1 / 2; max-width: 8em; }
+}
 
 .features { display: grid; grid-template-columns: repeat(3, 1fr); gap: 16px; }
 .feature .ico { width: 40px; height: 40px; border-radius: 10px; display: grid; place-items: center; margin-bottom: 16px; background: var(--surface-2); color: var(--cream); }
@@ -179,9 +186,10 @@ kbd { font-size: 13px; padding: 1px 7px; border: 1px solid var(--border-hi); bor
 footer { margin-top: 96px; border-top: 1px solid var(--border); padding: 32px 0 48px; color: var(--text-3); font-size: 14px; }
 footer .wrap { display: flex; flex-wrap: wrap; gap: 12px 28px; align-items: center; justify-content: space-between; }
 footer a { color: var(--text-2); }
-.hero-grid > *, .problems > *, .features > *, .row > *, .steps li > *, .keys-grid > * { min-width: 0; }
+.hero-grid > *, .features > *, .row > *, .steps li > *, .keys-grid > * { min-width: 0; }
 @media (max-width: 620px) {
   .wrap { padding: 0 16px; }
+  .steps li { grid-template-columns: 36px minmax(0, 1fr); gap: 12px; }
   section { padding-top: 72px; }
   table.keys td:first-child { white-space: normal; }
 }
@@ -194,6 +202,7 @@ footer a { color: var(--text-2); }
   <nav class="wrap nav" aria-label="Main">
     <a class="brand" href="#top"><img src="img/icon-192.png" alt="" width="32" height="32">SlothSearch</a>
     <ul>
+      <li><a href="#examples">Examples</a></li>
       <li><a href="#features">Features</a></li>
       <li><a href="#keys">Keys</a></li>
       <li><a href="#install">Install</a></li>
@@ -213,11 +222,11 @@ footer a { color: var(--text-2); }
         <div>
           <span class="eyebrow"><span class="dot" aria-hidden="true"></span>Free and open source · Windows 10 &amp; 11</span>
           <h1>Everything on your PC, <em>one keystroke away</em>.</h1>
-          <p class="lede">Press <kbd>Alt</kbd> <kbd>Space</kbd> and start typing. SlothSearch finds apps, every file on your disk, open windows, git repos, Settings pages and math in about 50 milliseconds. The sloth is just for show.</p>
+          <p class="lede">Press <kbd>Alt</kbd> <kbd>Space</kbd> to launch an app, switch windows or find a file. Remember a line of code but forgot the filename? Search inside your projects and jump straight to the match.</p>
           <div class="ctas">
             <a class="btn btn-primary" href="https://github.com/drhalto/slothsearch">
               <svg viewBox="0 0 16 16" aria-hidden="true" fill="currentColor"><path d="M8 0C3.58 0 0 3.58 0 8c0 3.54 2.29 6.53 5.47 7.59.4.07.55-.17.55-.38 0-.19-.01-.82-.01-1.49-2.01.37-2.53-.49-2.69-.94-.09-.23-.48-.94-.82-1.13-.28-.15-.68-.52-.01-.53.63-.01 1.08.58 1.23.82.72 1.21 1.87.87 2.33.66.07-.52.28-.87.51-1.07-1.78-.2-3.64-.89-3.64-3.95 0-.87.31-1.59.82-2.15-.08-.2-.36-1.02.08-2.12 0 0 .67-.21 2.2.82.64-.18 1.32-.27 2-.27.68 0 1.36.09 2 .27 1.53-1.04 2.2-.82 2.2-.82.44 1.1.16 1.92.08 2.12.51.56.82 1.27.82 2.15 0 3.07-1.87 3.75-3.65 3.95.29.25.54.73.54 1.48 0 1.07-.01 1.93-.01 2.2 0 .21.15.46.55.38A8.013 8.013 0 0016 8c0-4.42-3.58-8-8-8z"/></svg>
-              Get it on GitHub
+              View on GitHub
             </a>
             <a class="btn btn-ghost" href="#install">How to install</a>
           </div>
@@ -232,33 +241,42 @@ footer a { color: var(--text-2); }
       <figure class="shot hero-shot" style="max-width: 980px; margin-left: auto; margin-right: auto;">
         <img src="img/shot-preview.webp" width="1230" height="750" alt="The SlothSearch launcher with devduck.drhalto.com typed in. The left column offers to open the link or search the web; the right column shows the live page.">
       </figure>
-      <p class="caption">Type a web address and the page renders beside your results. Files get the same treatment: HTML, Markdown, PDF, images and code.</p>
+      <p class="caption">Preview a website beside your results, or look inside a PDF, image or source file before you open it.</p>
     </div>
   </div>
 
-  <section aria-labelledby="problem-h">
+  <section id="examples" aria-labelledby="examples-h">
     <div class="wrap">
-      <p class="kicker">The problem</p>
-      <h2 id="problem-h">Windows search is the slow one</h2>
-      <p class="sub">Three places to look for things, and none of them is quick.</p>
-      <div class="problems">
-        <div class="card">
-          <p class="label">Start menu</p>
-          <h3>It searches the web first</h3>
-          <p>Type a file name and you get web suggestions. Files outside your libraries rarely show up at all.</p>
-        </div>
-        <div class="card">
-          <p class="label">Explorer</p>
-          <h3>Its search box crawls</h3>
-          <p>It waits on the Windows Search index, and it can't be pointed at Everything, the tool that already knows every file on your disk.</p>
-        </div>
-        <div class="card">
-          <p class="label">Alt+Tab</p>
-          <h3>You can't type into it</h3>
-          <p>With twenty windows open, you scan thumbnails instead of typing the name of the one you want.</p>
-        </div>
-      </div>
-      <p class="answer"><img src="favicon.png" alt="" width="34" height="34">SlothSearch answers all three from one box, as you type.</p>
+      <p class="kicker">Search examples</p>
+      <h2 id="examples-h">Five searches to try with Alt+Space</h2>
+      <p class="sub">Copy an example, open SlothSearch and paste it into the search box.</p>
+      <ul class="examples">
+        <li>
+          <code>pdf last week</code>
+          <span>Find PDFs modified last week, even if you forgot the filename.</span>
+          <button class="copy" type="button" aria-label="Copy pdf last week">Copy</button>
+        </li>
+        <li>
+          <code>videos over 1gb</code>
+          <span>Find large videos across the drives Everything indexes.</span>
+          <button class="copy" type="button" aria-label="Copy videos over 1gb">Copy</button>
+        </li>
+        <li>
+          <code>/authentication</code>
+          <span>Search for this text in local Git projects with ripgrep. Press Enter to open the matching line in VS Code.</span>
+          <button class="copy" type="button" aria-label="Copy /authentication">Copy</button>
+        </li>
+        <li>
+          <code>gh slothsearch</code>
+          <span>Choose the GitHub result to search in your browser. Try <code>yt</code> for YouTube or <code>npm</code> for packages.</span>
+          <button class="copy" type="button" aria-label="Copy gh slothsearch">Copy</button>
+        </li>
+        <li>
+          <code>60 mph to km/h</code>
+          <span>See the conversion as you type. Press Enter to copy the answer.</span>
+          <button class="copy" type="button" aria-label="Copy 60 mph to km/h">Copy</button>
+        </li>
+      </ul>
     </div>
   </section>
 
@@ -266,17 +284,17 @@ footer a { color: var(--text-2); }
     <div class="wrap">
       <p class="kicker">Features</p>
       <h2 id="features-h">One box for everything you reach for</h2>
-      <p class="sub">Results come back ranked as you type, with the best match on top and the reasons it matched highlighted.</p>
+      <p class="sub">Select a result and press <kbd>Ctrl</kbd> <kbd>K</kbd> to see what you can do with it.</p>
       <div class="features">
         <div class="card feature">
           <div class="ico" aria-hidden="true"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M14 3H7a2 2 0 0 0-2 2v14a2 2 0 0 0 2 2h10a2 2 0 0 0 2-2V8z"/><path d="M14 3v5h5"/><path d="M9 14h6M9 17h4"/></svg></div>
-          <h3>Every file, instantly</h3>
-          <p>Files come from Everything's index, so your whole disk answers in about 50 ms. Dependency and build folders stay out of the way.</p>
+          <h3>File search</h3>
+          <p>Find files by name with Everything. Filter by type, size or date, or use <code>*.rs</code> to list Rust files.</p>
         </div>
         <div class="card feature">
           <div class="ico" aria-hidden="true"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><rect x="3" y="3" width="7" height="7" rx="1.5"/><rect x="14" y="3" width="7" height="7" rx="1.5"/><rect x="3" y="14" width="7" height="7" rx="1.5"/><rect x="14" y="14" width="7" height="7" rx="1.5"/></svg></div>
-          <h3>Apps, Store apps included</h3>
-          <p>Everything the Start menu lists, matched by initials too: <code>vsc</code> finds Visual Studio Code.</p>
+          <h3>Apps by name or initials</h3>
+          <p>Search the Start menu, including Store apps. Type <code>vsc</code> for Visual Studio Code.</p>
         </div>
         <div class="card feature">
           <div class="ico" aria-hidden="true"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><rect x="3" y="7" width="14" height="12" rx="2"/><path d="M7 7V5a2 2 0 0 1 2-2h10a2 2 0 0 1 2 2v10a2 2 0 0 1-2 2h-2"/></svg></div>
@@ -285,18 +303,18 @@ footer a { color: var(--text-2); }
         </div>
         <div class="card feature">
           <div class="ico" aria-hidden="true"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M3 7a2 2 0 0 1 2-2h4l2 2h8a2 2 0 0 1 2 2v8a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2z"/><circle cx="12" cy="13" r="2.5"/><path d="m14 15 2 2"/></svg></div>
-          <h3>Starts in your Explorer folder</h3>
-          <p>Open it over an Explorer window and it searches that folder. Enter on a folder moves that same window there.</p>
+          <h3>Explorer and file dialogs</h3>
+          <p>Search the active Explorer tab, or press <kbd>Alt</kbd> <kbd>Space</kbd> in a standard Open or Save dialog. When you see “Fill dialog”, Enter fills in the path for you to review.</p>
         </div>
         <div class="card feature">
           <div class="ico" aria-hidden="true"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M4 5h16l-6 7.5V19l-4 1v-7.5z"/></svg></div>
-          <h3>Type filters</h3>
-          <p><code>type:pdf</code>, <code>type:image</code>, <code>type:code</code>, or any extension. On its own, a filter lists the newest of that kind.</p>
+          <h3>Search inside a folder</h3>
+          <p>Select a folder or project and press <kbd>Ctrl</kbd> <kbd>F</kbd>. See matching lines in context before opening the file.</p>
         </div>
         <div class="card feature">
           <div class="ico" aria-hidden="true"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="m12 3 2.7 5.6 6.1.9-4.4 4.3 1 6.1L12 17l-5.4 2.9 1-6.1-4.4-4.3 6.1-.9z"/></svg></div>
-          <h3>Favorites and recents</h3>
-          <p><kbd>Ctrl</kbd> <kbd>D</kbd> pins anything: apps, web pages, Settings pages, folders, repos. The empty box shows them first, then your last five picks.</p>
+          <h3>Searchable favorites</h3>
+          <p>Pin a result with <kbd>Ctrl</kbd> <kbd>D</kbd>. Rename it with <kbd>F2</kbd> on the home screen and search by its new name. You can also set up aliases in settings.</p>
         </div>
         <div class="card feature">
           <div class="ico" aria-hidden="true"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><rect x="3" y="4" width="18" height="16" rx="2"/><path d="M12 4v16"/><path d="M15 9h3M15 12h3M15 15h2"/></svg></div>
@@ -305,13 +323,28 @@ footer a { color: var(--text-2); }
         </div>
         <div class="card feature">
           <div class="ico" aria-hidden="true"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><rect x="5" y="3" width="14" height="18" rx="2"/><path d="M8 7h8M8 12h.01M12 12h.01M16 12h.01M8 16h.01M12 16h.01M16 16h.01"/></svg></div>
-          <h3>Math and units</h3>
-          <p><code>15% of 80</code>, <code>sqrt(2)*100</code>, <code>60 mph to km/h</code>, <code>5 GB to MB</code>. Enter copies the answer.</p>
+          <h3>Math, units and colors</h3>
+          <p>Try <code>15% of 80</code> or <code>5 GB to MB</code>. Enter a hex color to see a palette, or sample one from your screen.</p>
         </div>
         <div class="card feature">
           <div class="ico" aria-hidden="true"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="m5 8 4 4-4 4"/><path d="M12 17h7"/></svg></div>
-          <h3>Actions on everything</h3>
-          <p><kbd>Ctrl</kbd> <kbd>K</kbd>: open in VS Code or Terminal, start Claude Code in a folder, copy the file itself, run as administrator, show in Explorer.</p>
+          <h3>Resume a workspace</h3>
+          <p>Check the Git branch and local changes. Press <kbd>Ctrl</kbd> <kbd>Shift</kbd> <kbd>R</kbd> to open VS Code, a terminal and the project note if available.</p>
+        </div>
+        <div class="card feature">
+          <div class="ico" aria-hidden="true"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M4 5h16v14H4z M4 10h16 M4 15h16 M10 7.5h4 M10 12.5h4"/></svg></div>
+          <h3>File shelf</h3>
+          <p>Collect files across searches with <kbd>Ctrl</kbd> <kbd>Space</kbd>. Press <kbd>Ctrl</kbd> <kbd>B</kbd> to drag them together, move them, rename a batch or make a ZIP.</p>
+        </div>
+        <div class="card feature">
+          <div class="ico" aria-hidden="true"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M9 5H5v16h14V5h-4 M9 3h6v4H9z M9 12h6 M9 16h4"/></svg></div>
+          <h3>Clipboard tools</h3>
+          <p>Remove tracking parameters from a copied link, format JSON or read text from an image. Turn on history to search earlier clips with <kbd>Alt</kbd> <kbd>Shift</kbd> <kbd>V</kbd>.</p>
+        </div>
+        <div class="card feature">
+          <div class="ico" aria-hidden="true"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M8 4H4v4 M16 4h4v4 M20 16v4h-4 M8 20H4v-4 M8 9h8v6H8z"/></svg></div>
+          <h3>Screenshots and recording</h3>
+          <p>Capture a region and add arrows, highlight text or black out details before copying. Extract text with Windows OCR, pin the snip on top or record a clip.</p>
         </div>
       </div>
     </div>
@@ -320,14 +353,14 @@ footer a { color: var(--text-2); }
   <section aria-labelledby="tour-h">
     <div class="wrap">
       <p class="kicker">A closer look</p>
-      <h2 id="tour-h">It does the obvious thing</h2>
+      <h2 id="tour-h">Inside the launcher</h2>
       <p class="sub">Every screenshot here is the real app on a real PC.</p>
       <div class="tour">
         <div class="row">
           <div class="copy-col">
             <h3>It knows which folder you're in</h3>
             <p>Press the hotkey over an Explorer window and the search starts in that folder, shown as a chip. Backspace on an empty box searches everywhere instead.</p>
-            <p>Pick a folder and that same Explorer window goes there. Pick a Markdown file and it renders, images and all.</p>
+            <p>Pick a folder and the same Explorer tab opens it. Pick a Markdown file to preview it with local images.</p>
           </div>
           <figure class="shot"><img src="img/shot-explorer.webp" width="1230" height="750" loading="lazy" alt="SlothSearch opened over an Explorer window on the SlothSearch folder: a folder chip in the search bar, README.md as the result, and the README rendered in the preview pane."></figure>
         </div>
@@ -335,21 +368,21 @@ footer a { color: var(--text-2); }
           <div class="copy-col">
             <h3><code>type:pdf</code>, then keep typing</h3>
             <p>Type a filter and a space and it becomes a chip. Pick one from the menu at the right of the search bar, or cycle with <kbd>Ctrl</kbd> <kbd>Tab</kbd>.</p>
-            <p>Works with any extension, too: <code>type:stl</code>, <code>type:blend</code>.</p>
+            <p>Try any extension, including <code>type:stl</code> or <code>type:blend</code>.</p>
           </div>
           <figure class="shot"><img src="img/shot-filter.webp" width="1230" height="750" loading="lazy" alt="An Images filter chip with the search sloth: image files named sloth, with the selected SVG previewed on the right."></figure>
         </div>
         <div class="row">
           <div class="copy-col">
             <h3>A launchpad you set up</h3>
-            <p>The empty box is yours: the apps, sites, Settings pages and repos you pinned, in the order you want, then whatever you opened last.</p>
-            <p>And it learns. Whatever you pick for a search ranks first for that search next time.</p>
+            <p>With the search box empty, your pinned apps, sites, Settings pages and repos appear above your last five picks.</p>
+            <p>SlothSearch remembers what you choose and uses it to rank the next search.</p>
           </div>
           <figure class="shot"><img src="img/shot-favorites.webp" width="1230" height="750" loading="lazy" alt="The empty search box showing Favorites: Visual Studio Code, Google Chrome, a web page, a project folder, Display settings and Lock."></figure>
         </div>
         <div class="row">
           <div class="copy-col">
-            <h3>Answers, not just results</h3>
+            <h3>A calculator that copies the answer</h3>
             <p>Arithmetic, percentages and unit conversions show up as you type. Enter copies the number.</p>
           </div>
           <figure class="shot"><img src="img/shot-calc.webp" width="1230" height="750" loading="lazy" alt="60 mph to km/h typed in; the calculator result reads 96.56064 km/h."></figure>
@@ -361,31 +394,39 @@ footer a { color: var(--text-2); }
   <section id="keys" aria-labelledby="keys-h">
     <div class="wrap">
       <p class="kicker">Keys</p>
-      <h2 id="keys-h">Your hands never leave the keyboard</h2>
-      <p class="sub">Every action has a shortcut, and <kbd>Ctrl</kbd> <kbd>K</kbd> lists them for whatever's selected.</p>
+      <h2 id="keys-h">Keyboard shortcuts</h2>
+      <p class="sub">Use these defaults or <a href="https://github.com/drhalto/slothsearch#settings">customize the launcher hotkeys</a>.</p>
       <div class="keys-grid">
         <table class="keys">
           <thead><tr><th scope="col">Keys</th><th scope="col">Does</th></tr></thead>
           <tbody>
             <tr><td><kbd>Alt</kbd> <kbd>Space</kbd></td><td>Open or close SlothSearch</td></tr>
             <tr><td><kbd>Alt</kbd> <kbd>`</kbd></td><td>Open the window switcher</td></tr>
+            <tr><td><kbd>Alt</kbd> <kbd>Shift</kbd> <kbd>V</kbd></td><td>Search the clipboard and paste into the previous app</td></tr>
+            <tr><td><kbd>Ctrl</kbd> <kbd>Shift</kbd> <kbd>S</kbd></td><td>Capture a snip or start recording</td></tr>
+            <tr><td><kbd>Ctrl</kbd> <kbd>Shift</kbd> <kbd>P</kbd></td><td>Pick a color from the screen</td></tr>
             <tr><td><kbd>Enter</kbd></td><td>Open, switch to, run, or copy the answer</td></tr>
             <tr><td><kbd>Ctrl</kbd> <kbd>Enter</kbd></td><td>Show in Explorer</td></tr>
             <tr><td><kbd>Ctrl</kbd> <kbd>K</kbd></td><td>All actions for the selected result</td></tr>
             <tr><td><kbd>Ctrl</kbd> <kbd>D</kbd></td><td>Add to or remove from Favorites</td></tr>
+            <tr><td><kbd>F2</kbd></td><td>Rename a favorite on the home screen</td></tr>
             <tr><td><kbd>Ctrl</kbd> <kbd>Tab</kbd></td><td>Next type filter</td></tr>
           </tbody>
         </table>
         <table class="keys">
           <thead><tr><th scope="col">Keys</th><th scope="col">Does</th></tr></thead>
           <tbody>
+            <tr><td><kbd>Ctrl</kbd> <kbd>F</kbd></td><td>Search inside a project or folder</td></tr>
+            <tr><td><kbd>Ctrl</kbd> <kbd>Shift</kbd> <kbd>R</kbd></td><td>Resume a workspace</td></tr>
+            <tr><td><kbd>Ctrl</kbd> <kbd>Space</kbd></td><td>Add or remove a file or folder on the shelf</td></tr>
+            <tr><td><kbd>Ctrl</kbd> <kbd>B</kbd></td><td>Show the file shelf</td></tr>
             <tr><td><kbd>Ctrl</kbd> <kbd>E</kbd> / <kbd>T</kbd> / <kbd>L</kbd></td><td>Open in VS Code, Terminal, or start Claude Code there</td></tr>
             <tr><td><kbd>Ctrl</kbd> <kbd>Shift</kbd> <kbd>C</kbd></td><td>Copy the path</td></tr>
             <tr><td><kbd>Ctrl</kbd> <kbd>Shift</kbd> <kbd>F</kbd></td><td>Copy the file itself, ready to paste</td></tr>
             <tr><td><kbd>Ctrl</kbd> <kbd>Shift</kbd> <kbd>Enter</kbd></td><td>Run as administrator</td></tr>
             <tr><td><kbd>Alt</kbd> <kbd>Enter</kbd></td><td>Properties</td></tr>
             <tr><td><kbd>Ctrl</kbd> <kbd>1</kbd>…<kbd>9</kbd></td><td>Open the nth result</td></tr>
-            <tr><td><kbd>Backspace</kbd></td><td>On an empty box: drop the filter, then the folder</td></tr>
+            <tr><td><kbd>Backspace</kbd></td><td>Clear the filter, then the folder, when the box is empty</td></tr>
           </tbody>
         </table>
       </div>
@@ -396,46 +437,47 @@ footer a { color: var(--text-2); }
     <div class="wrap">
       <p class="kicker">Install</p>
       <h2 id="install-h">Three steps and it's yours</h2>
-      <p class="sub">SlothSearch builds from source on your machine. It runs on Windows 10 and 11.</p>
+      <p class="sub">Build from source on Windows 11 or Windows 10 with WebView2. You’ll need Git for the commands below.</p>
       <ol class="steps">
         <li>
           <div>
             <h3>Install Everything</h3>
-            <p>SlothSearch gets its file results from <a href="https://www.voidtools.com/">Everything</a> by voidtools. Install version 1.4 and leave it running; it starts with Windows.</p>
+            <p>SlothSearch gets its file results from <a href="https://www.voidtools.com/">Everything</a> by voidtools. Install version 1.4 and leave it running.</p>
           </div>
         </li>
         <li>
           <div>
             <h3>Install Rust</h3>
-            <p>Get <a href="https://rustup.rs/">rustup</a> and take the defaults (the MSVC toolchain).</p>
+            <p>Run <a href="https://rustup.rs/">rustup</a> with the default MSVC toolchain. Install the C++ build tools if prompted.</p>
           </div>
         </li>
         <li>
           <div>
             <h3>Build and install SlothSearch</h3>
-            <p>In PowerShell:</p>
+            <p>Run these commands in PowerShell.</p>
             <div class="code"><code><span class="p">&gt; </span>git clone https://github.com/drhalto/slothsearch
 <span class="p">&gt; </span>cd slothsearch
-<span class="p">&gt; </span>.\scripts\install.ps1</code><button class="copy" type="button" data-copy="git clone https://github.com/drhalto/slothsearch&#10;cd slothsearch&#10;.\scripts\install.ps1">Copy</button></div>
+<span class="p">&gt; </span>.\scripts\install.ps1</code><button class="copy" type="button" aria-label="Copy installation commands" data-copy="git clone https://github.com/drhalto/slothsearch&#10;cd slothsearch&#10;.\scripts\install.ps1">Copy</button></div>
             <p style="margin-top: 12px;">It builds a release, installs to <code>%LOCALAPPDATA%\Programs\SlothSearch</code>, starts at login, and puts a sloth in your tray. Press <kbd>Alt</kbd> <kbd>Space</kbd>.</p>
           </div>
         </li>
       </ol>
-      <p class="note">Run the same script to update. <code>.\scripts\install.ps1 -Uninstall</code> removes it and keeps your settings. Hotkeys, the web search engine, theme and excluded folders live in <code>%APPDATA%\SlothSearch\config.toml</code>, which opens from the launcher with <kbd>Ctrl</kbd> <kbd>,</kbd>.</p>
+      <p class="note">For <code>/text</code> and <kbd>Ctrl</kbd> <kbd>F</kbd> searches, install <a href="https://github.com/BurntSushi/ripgrep#installation">ripgrep</a> and make sure <code>rg.exe</code> is on your PATH. Text extraction from images needs a supported Windows OCR language pack.</p>
+      <p class="note">To update, run <code>git pull --ff-only</code> in the cloned folder and rerun the install script. <code>.\scripts\install.ps1 -Uninstall</code> removes it and keeps your settings. Press <kbd>Ctrl</kbd> <kbd>,</kbd> in the launcher to <a href="https://github.com/drhalto/slothsearch#settings">configure aliases, providers and workspaces</a>.</p>
     </div>
   </section>
 
   <section id="privacy" class="privacy" aria-labelledby="privacy-h">
     <div class="wrap">
       <p class="kicker">Privacy</p>
-      <h2 id="privacy-h">It stays on your PC</h2>
-      <p class="sub">A search box sees everything you type, so here's exactly where that goes.</p>
+      <h2 id="privacy-h">What stays on your PC?</h2>
+      <p class="sub">SlothSearch works without an account and sends no telemetry.</p>
       <ul>
-        <li><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M20 6 9 17l-5-5"/></svg><span><strong>No accounts, no telemetry.</strong> Nothing phones home.</span></li>
-        <li><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M20 6 9 17l-5-5"/></svg><span><strong>Searches stay local.</strong> File queries go to Everything on your own machine, as Windows messages.</span></li>
-        <li><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M20 6 9 17l-5-5"/></svg><span><strong>Local previews block remote content.</strong> Selected web addresses load after a short pause. Opening a web search sends your query to your chosen search engine.</span></li>
-        <li><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M20 6 9 17l-5-5"/></svg><span><strong>File previews can't run code.</strong> HTML, SVG and PDF previews open with scripts off.</span></li>
-        <li><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M20 6 9 17l-5-5"/></svg><span><strong>Your data is plain files.</strong> Settings, history and favorites live in <code>%APPDATA%\SlothSearch</code>; delete them any time.</span></li>
+        <li><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M20 6 9 17l-5-5"/></svg><span><strong>Local search.</strong> Everything looks up filenames on your PC. Ripgrep searches file contents locally. Local previews block remote resources and disable scripts.</span></li>
+        <li><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M20 6 9 17l-5-5"/></svg><span><strong>Web requests.</strong> A selected web address loads in the preview after a short pause. Choosing a search provider sends your query to that site in your browser.</span></li>
+        <li><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M20 6 9 17l-5-5"/></svg><span><strong>Clipboard.</strong> SlothSearch reads the current clipboard to suggest actions by default. History is off by default and stays in memory when enabled. Set both <code>clipboard_actions</code> and <code>clipboard_history</code> to <code>false</code> to stop automatic reads.</span></li>
+        <li><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M20 6 9 17l-5-5"/></svg><span><strong>Screenshots.</strong> Snips open in the editor before anything is copied. Black out sensitive details before you copy, save or drag the image. Edits are permanent.</span></li>
+        <li><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M20 6 9 17l-5-5"/></svg><span><strong>Local files.</strong> Settings, favorites and launch history live in <code>%APPDATA%\SlothSearch</code>. Optional <a href="https://github.com/drhalto/slothsearch#settings">search diagnostics</a> save query text, rankings and timing there for the <code>slothsearch misses</code> report. Diagnostics are off by default.</span></li>
       </ul>
     </div>
   </section>
@@ -446,7 +488,7 @@ footer a { color: var(--text-2); }
         <figure class="shot"><img src="img/shot-nothing.webp" width="1230" height="750" decoding="async" alt="A search with no matches: the sloth sits in the results area above the words No results, I looked everywhere. Quickly, for once."></figure>
         <div>
           <h2 id="why-h">Why a sloth?</h2>
-          <p>Because a search box this fast deserved a mascot that isn't. SlothSearch answers in about 50 milliseconds; the sloth looks like he took the afternoon.</p>
+          <p>By the time he turns to look at your cursor, you’ve probably already found the file.</p>
           <p>He only shows up when nothing matches, and he's honest about it.</p>
         </div>
       </div>
@@ -457,10 +499,11 @@ footer a { color: var(--text-2); }
 <footer>
   <div class="wrap">
     <span>SlothSearch · <a href="https://github.com/drhalto/slothsearch/blob/main/LICENSE">MIT license</a> · made by <a href="https://github.com/drhalto">drhalto</a></span>
-    <span>Also from drhalto: <a href="https://devduck.drhalto.com/">DevDuck</a>, every dev server on your PC</span>
+    <span>Also by drhalto · <a href="https://devduck.drhalto.com/">DevDuck</a>, every dev server on your PC</span>
   </div>
 </footer>
 
+<span id="copy-status" role="status" style="position: absolute; width: 1px; height: 1px; overflow: hidden; clip-path: inset(50%)"></span>
 <script>
 // The sloth turns toward your cursor, at sloth speed (the CSS transition does the slow part).
 (() => {
@@ -481,16 +524,25 @@ footer a { color: var(--text-2); }
   }, { passive: true });
 })();
 
-// Copy buttons.
-for (const b of document.querySelectorAll(".copy")) {
-  b.addEventListener("click", async () => {
+// Keep the visible example and the copied text in sync.
+const copyStatus = document.getElementById("copy-status");
+for (const button of document.querySelectorAll(".copy")) {
+  const code = button.parentElement.querySelector("code");
+  let reset;
+  button.addEventListener("click", async () => {
+    clearTimeout(reset);
     try {
-      await navigator.clipboard.writeText(b.dataset.copy);
-      b.textContent = "Copied";
+      await navigator.clipboard.writeText(button.dataset.copy ?? code.textContent);
+      button.textContent = "Copied";
+      copyStatus.textContent = "Copied to the clipboard.";
     } catch {
-      b.textContent = "Select and copy";
+      button.textContent = "Select and copy";
+      copyStatus.textContent = "Copy unavailable. Select the text and copy it manually.";
     }
-    setTimeout(() => (b.textContent = "Copy"), 1800);
+    reset = setTimeout(() => {
+      button.textContent = "Copy";
+      copyStatus.textContent = "";
+    }, 1800);
   });
 }
 </script>

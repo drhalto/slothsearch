@@ -2,23 +2,32 @@
 
 # SlothSearch
 
-Spotlight for Windows, in Rust. Press **Alt+Space** and type: apps, files, open windows, git
-repos, Settings pages, math and unit conversions, and web addresses all come back in one ranked
-list, as you type. Files come from [Everything](https://www.voidtools.com/), so the whole disk is
-searched in about 50 ms. The mascot is a sloth. It is not a sloth.
+SlothSearch is a free Windows launcher written in Rust. Press **Alt+Space** to open apps,
+switch windows, find files with [Everything](https://www.voidtools.com/) or search inside
+a project. Try `pdf last week` to find a recent document or `/authentication` to jump to a line of code.
 
-Website: **https://slothsearch.drhalto.com**
+[Website](https://slothsearch.drhalto.com/) · [Install](#install) · [Keyboard shortcuts](#using-it) · [Search examples](#search-shortcuts) · [Workspaces, file shelf, snips and clipboard](#desktop-workflows) · [Settings](#settings)
 
 ![SlothSearch with a web address typed and a live preview of the page in the side pane](assets/screenshot.png)
 
 ## Install
 
-Needs Windows 11 (or 10 with WebView2) and Everything 1.4 running.
+Use Windows 11 or Windows 10 with WebView2. Install [Everything 1.4](https://www.voidtools.com/)
+and leave it running. You’ll also need Git and the [Rust MSVC toolchain](https://rustup.rs/).
+For text search inside files, put [ripgrep](https://github.com/BurntSushi/ripgrep#installation)
+on your PATH.
+
+Run these commands in PowerShell to build, install and start SlothSearch.
 
 ```powershell
-.\scripts\install.ps1            # build, install to %LOCALAPPDATA%\Programs\SlothSearch, start at login
-.\scripts\install.ps1 -Uninstall # remove (settings in %APPDATA%\SlothSearch stay)
+git clone https://github.com/drhalto/slothsearch
+cd slothsearch
+.\scripts\install.ps1
 ```
+
+The installer adds a Start menu shortcut and starts SlothSearch at login. To update, run
+`git pull --ff-only` in the cloned folder and rerun the script. To uninstall, run
+`.\scripts\install.ps1 -Uninstall`. Your settings stay in `%APPDATA%\SlothSearch`.
 
 ## Using it
 
